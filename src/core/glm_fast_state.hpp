@@ -914,6 +914,11 @@ struct Glm5Model::FastState {
     std::vector<std::map<unsigned long long, int>> tv_rmap;   // per RAM class: slot pointer -> slot
     uint64_t tv_n = 0, tv_stale_new = 0, tv_dup_new = 0, tv_split_new = 0, tv_vbad_new = 0, tv_lines = 0;
     std::atomic<uint64_t> tv_use_same{0}, tv_use_wrong{0}, tv_promo_wrong{0}, tv_taint_use{0};
+    // MAYA_GLM_ADMIT=all: a decode's disk read with no free RAM slot takes the least recently used RAM expert's slot of
+    // a layer this token has passed (the route service thread's), and the boundary forgets the evicted experts' table
+    // entries; admit_evict counts them
+    std::vector<int> admit_cleared;
+    uint64_t admit_evict = 0;
     size_t ram_bytes = 0;
     size_t all_bytes = 0;   // the bytes of every routed expert of this part's layers (the Monitor's tiers)
     // ---- demotions VRAM -> RAM (copy stream, D2H) of the victims that make room for spares
