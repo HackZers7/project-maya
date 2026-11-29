@@ -83,6 +83,13 @@ DEFAULTS = {
     "MAYA_GLM_SLOT_GB": "64",              # their total size on disk, GB (the engine's 16)
     "MAYA_GLM_SLOT_DIR": "/data/slots",    # the slots folder (mounted from ./data/slots; empty: the engine's
                                            # default <pack>/slots, beside the GGUF shards in the models mount)
+    "MAYA_HY4_SLOT_KEEP": "1",             # "1": Hy4-Flash's conversation slots (v1.1.85's MAYA_HY4_SLOT_KEEP) outlive
+                                           # the engine, like the GLM ones
+    "MAYA_HY4_SLOT_CAP": "4",              # conversations kept in RAM (the engine's own default)
+    "MAYA_HY4_SLOT_RAM_GB": "",            # their RAM at most, GB ("" = the count alone, the engine's default)
+    "MAYA_HY4_SLOT_GB": "64",              # the folder's slots' total size, GB (the engine's 16; GLM's 64)
+    "MAYA_HY4_SLOT_DIR": "/data/slots-hy4",  # the slots folder (mounted from ./data/slots-hy4; empty: the
+                                           # engine's default <pack>/slots, beside the GGUF shards)
     "MAYA_MODEL": "glm-5.3-flash",         # the default model: "glm-5.3-flash" or "hy4-flash"
 }
 env = {k: os.environ.setdefault(k, v) for k, v in DEFAULTS.items()}
@@ -213,13 +220,27 @@ def manage_hy4(cfg: str) -> None:
     # reads HY4_ABLATE (the file; its header must match the model's geometry - a wrong one
     # ends the load) at every start, so it can be turned on or off without re-running a
     # setup. A missing file ends the start here: the model would answer as the stock one
-    # until the vector is in place. The GLM-only pins that remain (the RAM tier, the slots)
-    # do not apply to maya-hy4: its experts come from the model file's page cache, which
-    # the container's memory limit bounds by itself.
+    # until the vector is in place. The RAM tier stays GLM-only: maya-hy4's experts come
+    # from the model file's page cache, which the container's memory limit bounds by
+    # itself. The conversation slots (v1.1.85's MAYA_HY4_SLOT_*) are pinned like the GLM
+    # ones: a conversation set aside when another model takes its place comes back from
+    # RAM or the folder without re-reading its prompt (docs/SETTINGS.md: the MAYA_HY4_SLOT_
+    # rows; an empty MAYA_HY4_SLOT_DIR restores the engine's <pack>/slots).
     with open(cfg) as f:
         c = json.load(f)
     c["idle_unload_s"] = int(env["MAYA_IDLE_UNLOAD_S"] or 0)
     c.setdefault("env", {})
+    c["env"]["MAYA_HY4_SLOT_KEEP"] = env["MAYA_HY4_SLOT_KEEP"]
+    c["env"]["MAYA_HY4_SLOT_CAP"] = env["MAYA_HY4_SLOT_CAP"]
+    if env["MAYA_HY4_SLOT_RAM_GB"]:
+        c["env"]["MAYA_HY4_SLOT_RAM_GB"] = env["MAYA_HY4_SLOT_RAM_GB"]
+    else:
+        c["env"].pop("MAYA_HY4_SLOT_RAM_GB", None)
+    c["env"]["MAYA_HY4_SLOT_GB"] = env["MAYA_HY4_SLOT_GB"]
+    if env["MAYA_HY4_SLOT_DIR"]:
+        c["env"]["MAYA_HY4_SLOT_DIR"] = env["MAYA_HY4_SLOT_DIR"]
+    else:
+        c["env"].pop("MAYA_HY4_SLOT_DIR", None)
     for k in ("HY4_ABLATE", "HY4_ABLATE_SCALE"):
         c["env"].pop(k, None)
     a = env["MAYA_HY4_ABLATE"].strip()
