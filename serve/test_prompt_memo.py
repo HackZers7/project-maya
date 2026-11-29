@@ -377,6 +377,33 @@ class SameIdsAfterTheHotSwitch(_MemoEnv, unittest.TestCase):
         self.assertEqual(memo, full, "after the switch: the memo's ids are not the new model's")
 
 
+class HiddenThinkAfterTheHotSwitch(unittest.TestCase):
+    def test_the_switch_re_reads_inklings_hidden_thinking(self):
+        """v1.1.85's flag for a picture with thinking off belongs to the model: Small hides its reasoning, Mini (and
+        every other family) answers in its text segment.  A switch from one to the other must not keep the old one's
+        prompt shape.  Service.remodel is the same seam the start uses for all per-model settings."""
+        from types import SimpleNamespace
+        from unittest import mock
+
+        svc = service("glm5")
+        plain = svc.template                             # a family without Inkling's hidden thinking
+        svc.ik2_hidden_think = True                      # Small was running
+        inkling = ChatTemplate(ROOT / "serve/chat_template.jinja")
+        args = SimpleNamespace(fit_max_tokens=False, idle_unload=None, engine="maya", config=None, api_key="")
+        with mock.patch.object(svc, "_derive_stop_state"), \
+                mock.patch.object(inkling, "inkling", True, create=True):
+            parts = SimpleNamespace(tok=svc.tok, template=inkling, sampling_defaults={}, config_path=None,
+                                    savings=None, shared_path=None, shared={})
+            svc.remodel(args, {"model_name": "inkling-2-mini"}, parts, svc.engine, None, None)
+            self.assertFalse(svc.ik2_hidden_think, "a switch to Mini kept Small's hidden thinking")
+            svc.remodel(args, {"model_name": "inkling-2-small"}, parts, svc.engine, None, None)
+            self.assertTrue(svc.ik2_hidden_think, "a switch to Small lost its hidden thinking")
+            other = SimpleNamespace(tok=svc.tok, template=plain, sampling_defaults={}, config_path=None,
+                                    savings=None, shared_path=None, shared={})
+            svc.remodel(args, {}, other, svc.engine, None, None)
+            self.assertFalse(svc.ik2_hidden_think, "a switch away from Inkling kept the hidden thinking")
+
+
 class RestorePointsFast(unittest.TestCase):
     def test_the_same_as_the_original(self):
         rng = random.Random(7)
