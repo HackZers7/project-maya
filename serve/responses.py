@@ -168,10 +168,12 @@ def normalize_request(req):
     The template represents tool results by order, so validate call IDs here and reorder
     each complete group of results to its calls' order before those IDs are stripped.
     """
+    # (ablate: Maya's refusal-ablation switch, as on Chat Completions; load-options: the server's per-request load
+    #  parameters - it parses and pops the field before this normalizer sees it)
     allowed = {"model", "input", "instructions", "tools", "tool_choice", "parallel_tool_calls", "reasoning",
                "max_output_tokens", "temperature", "top_p", "stream", "store", "metadata", "previous_response_id",
                "background", "text", "truncation", "include", "service_tier", "prompt_cache_key", "client_metadata",
-               "top_logprobs", "ablate"}   # (ablate: Maya's refusal-ablation switch, as on Chat Completions)
+               "top_logprobs", "ablate", "load-options"}
     for key in req:
         if key not in allowed:
             raise ValueError(f"unsupported Responses parameter: {key}")
