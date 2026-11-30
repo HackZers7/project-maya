@@ -1,0 +1,107 @@
+"""serve/load_options.py - how a request steers the way the model is loaded: the "load-options" field's validation,
+the sticky desired state kept per model, the engine environment it exports, and the semantic compare that decides a
+reload - all the pure parts, no server, no engine.
+
+The field is a JSON object in the request body whose keys are a strict whitelist (KEYS) and whose values are strictly
+JSON booleans; anything else is the request's own error, before any reload work runs.  Semantics, in short:
+
+  parse(req)          the body's "load-options" as {vision: bool, HY4_PP: bool} - only the keys the body carries -
+                      or None when it carries none.  A bad field raises ValueError (the server maps it to 400).
+  merge(stored, incoming)   the sticky desired set: the stored keys with the incoming ones over-written, as a new
+                      dict (a request without the field leaves the desired state as it is; rolling back is an
+                      explicit request with the opposite boolean).
+  export_env(opts)    the engine environment the options call for: HY4_PP as "1"/"0", only when the key is present
+                      (the engine keeps PP off with the variable unset).  vision is not an environment variable -
+                      it is handled config-side, so it never appears here.
+  needs_reload(desired, loaded)   a semantic compare, not a textual one: does any key the request asked for
+                      diverge from the loaded state (`loaded`: the same shape, describing what actually runs)?
+                      A key absent from the desired set is not enforced.  Equivalences: unset HY4_PP means PP off,
+                      unset or false vision means no vision.
+  conflict(hy4, desired)     hy4 cannot have both: the engine turns PP off when a vision tower is loaded, so
+                      asking for both is the request's error, not a silent half-application.
+
+Nothing here imports the server: the module is importable (and testable) on its own.  serve/server.py does the I/O
+and owns the per-model map and the reload; this is its vocabulary.
+"""
+from __future__ import annotations
+
+KEYS = ("vision", "HY4_PP")    # the strict whitelist: extending it is an explicit code change
+HY4_FAMILY = "hy4"
+
+
+def parse(req: dict | None) -> dict | None:
+    """The body's "load-options": the whitelisted keys it carries, their values as Python bools - or None when the
+    body has no such field (an explicit {} is a present field that asks for nothing, not None).  A field that is not
+    an object, an unknown key, or a value that is not a JSON boolean raises ValueError naming it (the server's 400)."""
+    if not isinstance(req, dict) or "load-options" not in req:
+        return None
+    opts = req["load-options"]
+    if not isinstance(opts, dict):
+        raise ValueError(f"load-options: an object of {', '.join(KEYS)} - true or false, not {type(opts).__name__}")
+    out = {}
+    for key, value in opts.items():
+        if key not in KEYS:
+            raise ValueError(f"load-options: {key} is not an option ({', '.join(KEYS)})")
+        if not isinstance(value, bool):      # (strictly a JSON boolean: 1 or "true" is not one)
+            raise ValueError(f"load-options: {key}: true or false, not {value!r}")
+        out[key] = value
+    return out
+
+
+def merge(stored: dict | None, incoming: dict | None) -> dict:
+    """The sticky desired set: `stored` with `incoming`'s keys over-written, as a new dict (the inputs are never
+    changed in place).  None counts as {} on either side."""
+    out = dict(stored or {})
+    out.update(incoming or {})
+    return out
+
+
+def export_env(opts: dict | None) -> dict:
+    """The engine environment the options call for: HY4_PP as "1"/"0", only when the key is present - unset stays
+    unset (the engine keeps PP off with no variable, and "0" would only add its own INFO line).  vision is not an
+    environment variable, so a desired vision state does not appear here."""
+    if not opts or "HY4_PP" not in opts:
+        return {}
+    return {"HY4_PP": "1" if opts["HY4_PP"] else "0"}
+
+
+def needs_reload(desired: dict | None, loaded: dict | None) -> bool:
+    """Does any key the request asked for diverge from the loaded state (the same shape, describing what actually
+    runs)?  A key absent from the desired set is not enforced: if the client never sent HY4_PP, the engine runs with
+    whatever it has.  Equivalences: unset HY4_PP means PP off, unset or false vision means no vision."""
+    if not desired:
+        return False
+    loaded = loaded or {}
+    for key, want in desired.items():
+        if key == "vision":
+            if bool(want) != bool(loaded.get("vision")):     # (None and False are both: no vision)
+                return True
+        elif key == "HY4_PP":
+            if bool(want) != _pp_on(loaded.get("HY4_PP")):
+                return True
+    return False
+
+
+def _pp_on(v) -> bool:
+    """Whether a loaded state's HY4_PP means on: the env value export_env wrote ("1"; "0" and unset mean off), or a
+    plain bool - the compare is semantic, not textual."""
+    if isinstance(v, bool):
+        return v
+    return v is not None and str(v).strip() == "1"
+
+
+def vision_capability(has_config_vision, has_engine_tower) -> bool:
+    """Whether the model can do vision at all: a server-side encoder (the setup's mmproj) or the engine's own tower.
+    The caller supplies both flags (serve/models.py knows where each family keeps them); with neither, a request
+    asking for vision is the request's error, not a silent text-only load."""
+    return bool(has_config_vision or has_engine_tower)
+
+
+def conflict(hy4: bool, desired: dict | None) -> str | None:
+    """The 400 for an impossible pair: on an hy4 model, vision and HY4_PP both true - the engine would disable PP
+    anyway when a vision tower is loaded (src/hy4 pp_init's "a vision tower is loaded" gate), so the request should
+    say which one it wants.  None: no conflict."""
+    if hy4 and desired and desired.get("vision") is True and desired.get("HY4_PP") is True:
+        return ("vision and HY4_PP: an hy4 model cannot have both - the engine turns PP off when a vision tower "
+                "is loaded; ask for one of them")
+    return None
