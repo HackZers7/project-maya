@@ -96,6 +96,56 @@ class ModelsLoad(Endpoints):
         self.assertEqual(Path(self.svc.config_path).name, self.other.name)
         self.assertEqual(self.svc._load_options_map[self.other.name], {"HY4_PP": True})
 
+    def test_a_failed_swap_restores_the_targets_remembered_options(self):
+        """A remembered set for the other model stays the pre-request one when its spawn fails: the model that ran
+        keeps serving, and a later switch to the target must still use the set it had before the failed 503."""
+        self.svc.load_options_set(self.other.name, {"HY4_PP": False})
+        before = dict(self.svc._load_options_map)
+        self.spawn_failure = RuntimeError("the engine did not start")
+        s, b = self.req("POST", "/models/load", {"model": self.other_name, "load-options": {"HY4_PP": True}})
+        self.assertEqual(s, 503, b)
+        self.assertIs(self.svc.engine, self.engine)
+        self.assertEqual(Path(self.svc.config_path).name, self.cfg.name)
+        self.assertEqual(self.svc._load_options_map, before)
+
+    def test_a_refused_swap_restores_the_targets_remembered_options(self):
+        """The 409 branch too: a swap refused before it starts leaves no half-remembered options on the target."""
+        self.svc.load_options_set(self.other.name, {"HY4_PP": False})
+        before = dict(self.svc._load_options_map)
+        with mock.patch.object(self.svc, "swap_now", side_effect=ValueError("the other model is busy")):
+            s, b = self.req("POST", "/models/load", {"model": self.other_name, "load-options": {"HY4_PP": True}})
+        self.assertEqual(s, 409, b)
+        self.assertEqual(self.svc._load_options_map, before)
+        self.assertEqual(self.spawned, [])
+
+    def test_a_no_op_waits_for_engine_readiness_before_answering(self):
+        """A load-options request starts from an engine that has not reported READY: the answer waits for the start
+        and only then says loaded, just as a field-less load does (the no-op itself spawns nothing)."""
+        ready = mock.patch.object(self.svc, "engine_ready", return_value=False)
+        started = []
+        ensure = mock.patch.object(self.svc, "ensure_engine",
+                                   side_effect=lambda: started.append(True))
+        with ready, ensure:
+            s, b = self.req("POST", "/models/load", {"load-options": {"HY4_PP": False}})
+        self.assertEqual((s, b["status"]["value"]), (200, "loaded"), b)
+        self.assertEqual(started, [True])
+        self.assertEqual(self.spawned, [])
+
+    def test_a_no_op_with_no_free_fifo_place_is_a_503(self):
+        """Waiting for readiness takes a FIFO place: with none free the options load reports 503, not loaded."""
+        with mock.patch.object(self.svc, "engine_ready", return_value=False), \
+             mock.patch.object(self.svc.fifo, "acquire", return_value=False):
+            s, b = self.req("POST", "/models/load", {"load-options": {"HY4_PP": False}})
+        self.assertEqual(s, 503, b)
+        self.assertIn("no free place", b["error"]["message"])
+
+    def test_a_no_op_whose_engine_does_not_start_is_a_503(self):
+        with mock.patch.object(self.svc, "engine_ready", return_value=False), \
+             mock.patch.object(self.svc, "ensure_engine", side_effect=RuntimeError("the engine did not start")):
+            s, b = self.req("POST", "/models/load", {"load-options": {"HY4_PP": False}})
+        self.assertEqual(s, 503, b)
+        self.assertIn("did not start", b["error"]["message"])
+
     def test_a_failed_reload_is_a_5xx_with_the_old_state_back(self):
         self.spawn_failure = RuntimeError("the engine did not start")
         s, b = self.req("POST", "/models/load", {"load-options": {"HY4_PP": True}})
@@ -104,6 +154,17 @@ class ModelsLoad(Endpoints):
         self.assertIn("did not start", b["error"]["message"])
         self.assertEqual(self.svc._load_options_map, {})
         self.assertEqual(self.engine.restarts, 1)
+
+
+class ModelsUnload(Endpoints):
+    def test_the_field_is_ignored_even_when_malformed(self):
+        """/models/unload never accepted load-options: a bad key, a bad value or a non-object stay ignored."""
+        for options in ({"bogus": True}, {"HY4_PP": 1}, 7):
+            with self.subTest(options=options):
+                s, b = self.req("POST", "/models/unload", {"load-options": options})
+                self.assertEqual((s, b["status"]["value"]), (200, "unloaded"), b)
+        self.assertEqual((self.spawned, self.svc._load_options_map), ([], {}))
+        self.assertIs(self.svc.engine, self.engine)
 
 
 class ChatCompletions(Endpoints):

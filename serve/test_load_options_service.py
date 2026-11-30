@@ -9,8 +9,11 @@ and the per-model memory a swap away and back keeps - against the mock engine, n
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -49,7 +52,8 @@ class Harness(unittest.TestCase):
     """A Service on the mock engine, its config beside another model's; the swap's two factories patched so the
     reload's inputs and outputs are visible: maya_parts sees the config the load builds (the overridden one) and makes
     the engine environment from it (the real child_env), maya_engine records the environment it is asked to spawn with
-    and returns another SpawnEngine - or raises `self.fail` when a test sets it."""
+    and returns another SpawnEngine - or raises `self.spawn_error` when a test sets it.  A test can also hold the next
+    spawn at `self.spawn_gate`, to overlap two options requests while the first reload is in flight."""
 
     def setUp(self):
         tok = ByteTokenizer()
@@ -63,7 +67,9 @@ class Harness(unittest.TestCase):
                                                  mcp_config=None)
         self.parts_of = []        # the config every maya_parts call was given (the load's, options applied)
         self.spawned = []         # (the config, its engine environment) of every maya_engine call
-        self.fail = None          # a test sets an exception: the next spawn raises it
+        self.spawn_error = None  # a test sets an exception: the next spawn raises it
+        self.spawn_gate = None   # a test sets an event: the next spawn waits there
+        self.spawn_started = threading.Event()
 
         def parts(a, cfg, config):
             self.parts_of.append(cfg)
@@ -77,8 +83,12 @@ class Harness(unittest.TestCase):
 
         def engine(cfg, parts, defer=False):
             self.spawned.append((cfg, dict(parts.engine_env)))
-            if self.fail is not None:
-                raise self.fail
+            gate, self.spawn_gate = self.spawn_gate, None
+            if gate is not None:
+                self.spawn_started.set()
+                gate.wait(timeout=10)
+            if self.spawn_error is not None:
+                raise self.spawn_error
             return SpawnEngine(self.svc.tok, "\n\nreloaded", env=parts.engine_env)
 
         for attr, fn in (("maya_parts", parts), ("maya_engine", engine)):
@@ -119,6 +129,34 @@ class Converge(Harness):
                          ({"HY4_PP": True}, {self.cfg.name: {"HY4_PP": True}}))
         self.svc.load_options_apply({"HY4_PP": True})
         self.assertEqual(len(self.spawned), 1)                         # (no second reload: it already runs so)
+
+    def test_a_second_options_request_waits_for_the_in_flight_reload(self):
+        """Two overlapping asks for the same set: the first reload holds every FIFO place with its spawn blocked;
+        the second must wait for it without a place of its own, then see the converged state and do no second reload."""
+        gate = threading.Event()
+        self.spawn_gate = gate
+        results = {}
+
+        def apply(key):
+            try:
+                results[key] = self.svc.load_options_apply({"HY4_PP": True})
+            except Exception as e:  # noqa: BLE001 - the thread's answer is asserted on the main thread
+                results[key] = e
+
+        first = threading.Thread(target=apply, args=("first",), daemon=True)
+        first.start()
+        self.assertTrue(self.spawn_started.wait(5), "the first reload did not reach the spawn")
+        second = threading.Thread(target=apply, args=("second",), daemon=True)
+        second.start()
+        time.sleep(0.2)
+        self.assertNotIn("second", results, "the second request did not wait for the reload in flight")
+        gate.set()
+        first.join(timeout=10)
+        second.join(timeout=10)
+        self.assertFalse(first.is_alive() or second.is_alive(), "a request hung on the in-flight reload")
+        self.assertEqual(results, {"first": {"HY4_PP": True}, "second": {"HY4_PP": True}})
+        self.assertEqual(len(self.spawned), 1)
+        self.assertEqual(self.svc._load_options, {"HY4_PP": True})
 
     def test_turning_hy4_pp_back_off_reloads_with_the_env_saying_so(self):
         """The rollback is an explicit false: the engine is spawned with HY4_PP=0 in its environment (which the engine
@@ -181,7 +219,7 @@ class Converge(Harness):
         and the desired set is the one it runs with again - the error goes on to the request as a 503."""
         self.svc.load_options_apply({"HY4_PP": True})
         running = self.svc.engine
-        self.fail = RuntimeError("the engine did not start")
+        self.spawn_error = RuntimeError("the engine did not start")
         with self.assertRaises(SV.JobError) as cm:
             self.svc.load_options_apply({"HY4_PP": False})
         self.assertEqual(cm.exception.status, 503)
@@ -224,6 +262,43 @@ class Converge(Harness):
             self.svc.load_options_set(self.other.name, {"vision": True})
         self.assertEqual(self.svc._load_options_map, {})
         self.assertEqual(self.spawned, [])
+
+
+class Rollback(Harness):
+    def test_failed_vision_reload_rebuilds_the_old_vision_from_the_remembered_set(self):
+        """Vision on disk, then a working state with it off: a reload back on that fails must put the old text-only
+        engine back with vision off - not re-enable the encoder the on-disk config would have spawned."""
+        self.svc.load_options_apply({"vision": True})
+        self.assertIsNotNone(self.svc.vision)
+        self.svc.load_options_apply({"vision": False})
+        self.assertIsNone(self.svc.vision)
+        running = self.svc.engine
+        self.spawn_error = RuntimeError("the engine did not start")
+        with self.assertRaises(SV.JobError) as cm:
+            self.svc.load_options_apply({"vision": True})
+        self.assertEqual(cm.exception.status, 503)
+        self.assertIs(self.svc.engine, running)
+        self.assertEqual(self.svc._load_options, {"vision": False})
+        self.assertIsNone(self.svc.vision)
+        self.assertFalse(self.svc.load_options_loaded()["vision"])
+
+    def test_failed_vision_off_reload_rebuilds_the_old_vision_from_the_remembered_set(self):
+        """Vision_off on disk, then a working state with vision on: a reload back off that fails must put the old
+        visual engine back with its encoder - not drop it because the on-disk config says vision_off."""
+        cfg = json.loads(self.cfg.read_text())
+        cfg["vision_off"] = cfg.pop("vision")
+        self.cfg.write_text(json.dumps(cfg))
+        self.svc.load_options_apply({"vision": False})                  # (matches the on-disk default: no reload)
+        self.svc.load_options_apply({"vision": True})
+        self.assertIsNotNone(self.svc.vision)
+        running = self.svc.engine
+        self.spawn_error = RuntimeError("the engine did not start")
+        with self.assertRaises(SV.JobError):
+            self.svc.load_options_apply({"vision": False})
+        self.assertIs(self.svc.engine, running)
+        self.assertEqual(self.svc._load_options, {"vision": True})
+        self.assertIsNotNone(self.svc.vision)
+        self.assertTrue(self.svc.load_options_loaded()["vision"])
 
 
 class Loaded(Harness):
