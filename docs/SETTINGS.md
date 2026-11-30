@@ -1608,6 +1608,64 @@ sum of the writes up to a visit stands in for the stream there, as the streams' 
 direction is then projected out at every visit's writes, as on the other models. A prompt is read in one chunk for the
 fit (up to 512 tokens: the fitting sets' prompts are well below that).
 
+## Model load options per request (`load-options`)
+
+A request can steer how its model is *loaded* - the engine's environment and whether the vision tower is on - with one
+top-level body key, `load-options` (a JSON object). It is accepted on `POST /models/load`, OpenAI's Chat Completions
+(`POST /v1/chat/completions`) and Responses (`POST /v1/responses`). Anthropic's Messages (`POST /v1/messages`) and
+Maya's model API (`/api/chat`, `/api/generate`) do not take it: there the key is not read and has no effect, as before. On the
+completion routes the options apply to the model the server has loaded - no per-request model choice is added.
+
+The object's keys are a strict, closed list: `vision` and `HY4_PP` today; extending it is an explicit code change. An
+unknown key is a 400. A value is strictly the JSON `true` or `false`; a string, a number or `null` is a 400, and so is
+`load-options` itself when it is not an object. Validation runs before any reload, on every route that takes the field.
+
+| Key | `true` | `false` |
+| --- | --- | --- |
+| `vision` | the model's vision tower must be active: the engine's own tower or the server's encoder | a text-only load: no vision |
+| `HY4_PP` | the Hy4 engine is spawned with `HY4_PP=1` (the two-GPU pipeline; it still stays off, with its `INFO PP: off (<reason>)` line, where a load-time gate does not hold) | the engine keeps PP off |
+
+The options are sticky per model: the server remembers each model's desired set in memory, keyed by the model config,
+and merges into it only the keys a request carries - a request without `load-options` leaves the set as it is, and
+rolling a key back is an explicit request with the opposite boolean. The set dies with the server: a restart returns
+every model to its config defaults, and nothing is written to disk. A model swapped away and back is re-loaded with its
+remembered set at once, so it needs no second reload to converge.
+
+A completion request whose stored set differs from the model's loaded state is reloaded before it runs, synchronously:
+the engine is torn down and spawned again from the same config with the overrides, and the request then answers on the
+reloaded model. Concurrent requests wait on the same FIFO a hot swap uses, exactly as during a model switch. `POST
+/models/load` with the field waits for the model to be ready and reports `loaded` (or the error); without it, the
+endpoint keeps its background swap and its status answer. A request whose set already matches the loaded state
+restarts nothing.
+
+If the reload fails, both the engine and the desired set go back to their pre-request values: the initiating request
+gets a 5xx, and later requests keep running on the old parameters - there is no automatic retry.
+
+Two requests are a 400 before any reload:
+
+- `vision: true` together with `HY4_PP: true` on a Hy4 model: the engine turns PP off anyway when a vision tower is
+  loaded, so the pair is refused rather than loaded out of the two.
+- `vision: true` for a model with no vision capability - neither an mmproj encoder nor an in-pack tower - rather than a
+  silent text-only load.
+
+`HY4_PP` on a model that is not Hy4 is not an error: it is proxied into the engine's environment, where nothing reads
+it, so it has no effect.
+
+**Unset `HY4_PP` means the serial loop, not PP on.** The engine enables the two-stage pipeline only when `HY4_PP` is set
+to a truthy value; with the variable absent it runs the serial loop and prints no `INFO PP:` line at all. So a
+`load-options` object that leaves `HY4_PP` out does not turn PP on - the engine keeps whatever the model config's `env`
+has (still the serial loop when the config has none).
+
+One `POST /models/load` body with the field (a completion route takes the same object beside its own fields, and the
+options apply to the loaded model):
+
+```json
+{
+  "model": "hy4-flash-maya-xs",
+  "load-options": {"vision": false, "HY4_PP": true}
+}
+```
+
 ## DeepSeek: tensor parallel 2 on Maya's own quants
 
 `--tp n` splits each expert's FFN between the group's GPUs, and a GGUF's experts split only in whole blocks of their

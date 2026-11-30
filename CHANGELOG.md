@@ -4,6 +4,12 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.1.86 - 2026-11-30
+
+A request can now choose how its model is loaded - the engine's vision tower and the Hy4 two-GPU pipeline - and the server reloads the model on the spot when the loaded state does not match.
+
+- **Model load options per request (`load-options`).** A top-level body key on `POST /models/load`, `POST /v1/chat/completions` and `POST /v1/responses` (not on `/v1/messages` or `/api/*`) takes a strict object of booleans, `vision` and `HY4_PP`. The set is sticky per model and held in memory (a restart returns to the config), and a completion or a load whose set differs from the loaded state reloads the model synchronously - the engine torn down and spawned from the same config with the overrides, requests waiting on the hot swap's FIFO - while a failed reload rolls the engine and the set back to the last working state. `vision: true` with `HY4_PP: true` on Hy4, or `vision: true` on a model with no vision capability, is a 400; `HY4_PP` on another model is proxied and has no effect; an unset `HY4_PP` keeps the serial loop (the engine turns PP on only for a truthy value). Settings in docs/SETTINGS.md.
+
 ## v1.1.85 - 2026-11-29
 
 Inkling 2 Small is fully supported: one setup command sets it up with pictures, its thinking levels, its own MTP drafter and contexts up to 1M, on NVIDIA and AMD PCs with about 150 GB of VRAM and RAM together. Inkling 2 Mini can now be split over three or more GPUs, and `--bench --compare` alternates which build opens each round.
