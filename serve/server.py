@@ -6979,7 +6979,11 @@ def make_handler(svc: Service):
                 body = json.loads(self._body().decode() or "{}")
             except Exception:  # noqa: BLE001 - no body: the running model
                 body = {}
+            opts = load_options.parse(body)               # a bad field is a 400 before any load, swap or unload
             name = (body or {}).get("model") or svc.model
+            if opts is not None and op == "load":
+                self._llamacpp_model_options(name, opts)
+                return
             if name != svc.model:
                 other = model_api.find_config(svc.models_root(), name)
                 if op == "load" and other is not None:    # another installed model: the swap (a load on request)
@@ -7012,6 +7016,36 @@ def make_handler(svc: Service):
                 return
             finally:
                 svc.fifo.release()
+            self._json(200, {"success": True, "model": name, "status": {"value": "loaded"}})
+
+        def _llamacpp_model_options(self, name, opts: dict):
+            """A /models/load carrying "load-options": answer only once the model is loaded with them.  The running
+            model (including another spelling of its config) converges here; another installed model gets its desired
+            set remembered before a swap in this thread - the reload itself holds every FIFO place, so nothing may
+            have taken one yet.  A field-less load keeps the background swap and its "loading" answer."""
+            if name == svc.model:
+                p, same = None, True
+            else:
+                p = model_api.find_config(svc.models_root(), name)
+                run = next((m for m in svc.model_listing() if m["running"]), None)
+                same = p is not None and run is not None and p.name == run["file"]
+            if same:
+                svc.load_options_apply(opts)
+            else:
+                if p is None:
+                    self._json(404, {"error": {"message": "model not found"}})
+                    return
+                if not self._mapi_gate(manage=True):
+                    return
+                svc.load_options_set(p.name, opts)    # its 400 must not be mistaken for a swap's 409
+                try:
+                    svc.swap_now(p.name)
+                except ValueError as e:
+                    self._json(409, {"error": str(e)})
+                    return
+                except Exception as e:  # noqa: BLE001 - the model that ran keeps serving, the caller hears why
+                    self._json(503, {"error": {"message": f"the swap to {model_api.public_name(p)} failed: {e}"}})
+                    return
             self._json(200, {"success": True, "model": name, "status": {"value": "loaded"}})
 
         # ------------------------------------------------------------ the model API (serve/model_api.py)
@@ -8031,6 +8065,8 @@ def make_handler(svc: Service):
             self.end_headers()
 
         def _responses(self, req):
+            opts = load_options.parse(req)                # strict whitelist accepts the field; the server owns it
+            req.pop("load-options", None)
             owner = self._response_owner()
             try:
                 previous = req.get("previous_response_id")
@@ -8056,6 +8092,8 @@ def make_handler(svc: Service):
             sampling["_api"] = "openai"
             sampling["_responses"] = True
             svc.check_request(sampling)
+            if opts is not None:
+                svc.load_options_apply(opts)               # the HTTP thread converges, also for background answers
             if req.get("background"):
                 initial = new_response(svc.model, req, status="queued")
                 work = lambda cancel, rid: self._response_work(req, sampling, history, validation, owner, cancel, rid, False)
@@ -8127,6 +8165,8 @@ def make_handler(svc: Service):
                     Path(emb).unlink(missing_ok=True)
 
         def _openai(self, req):
+            opts = load_options.parse(req)                # the field is ours: the translation layer never sees it
+            req.pop("load-options", None)
             req = svc.with_shared(req, "openai")
             req["_api"] = "web" if req.get("strata_resume") is True else "openai"   # the Monitor's request table
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
@@ -8141,6 +8181,8 @@ def make_handler(svc: Service):
                 extra = svc.mcp.template_tools(exclude=own)       # the request's own tools win a name clash
                 use_mcp = bool(extra)
                 tools = (tools or []) + extra or None
+            if opts is not None:
+                svc.load_options_apply(opts)               # before prepare's image turns and run's FIFO place
             turn_mark("prepare_start")
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
             turn_mark("prepared")
