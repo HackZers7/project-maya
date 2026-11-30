@@ -61,6 +61,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
 from serve import ds4_vision, gpu_map, hy4_vision, ling_vision, loop_guard, mm3_vision, model_api, model_pull, models, savings  # noqa: E402
+from serve import load_options  # noqa: E402  the "load-options" field's pure parts: the desired set, the engine env, the compare
 from serve import attach, mixed_gpus  # noqa: E402
 from serve import glm_link  # noqa: E402  GLM on an AMD APU + an NVIDIA card ("mixed_gpus")
 
@@ -3208,6 +3209,11 @@ class Service:
         self.unloaded = False                            # the engine was ended by the idle unload (not by a crash)
         self._engine_start = threading.Lock()            # ensure_engine: one start, also with --parallel's requests
         self._switch_lock = threading.Lock()             # switch_model: the checks and the in-flight marker, one at a time
+        # "load-options": the desired set for the model running now (None-equivalent: {} - none was asked) and every
+        # model's, keyed by the config file's name (the same identity /models/load and the listing's "file" use).
+        # In-memory only: a restart returns every model to its config's own settings; nothing is written to disk.
+        self._load_options = {}
+        self._load_options_map = {}
         self.updater = Updater(MAYA_VERSION)             # About > Updates: a newer release, and updating to it
         self._derive_stop_state()
 
@@ -3509,6 +3515,10 @@ class Service:
             self.config_path = str(Path(a.config).resolve())
             p = Path(self.config_path)
             self.savings = savings.Ledger(savings.ledger_path(p), p.name, self.model, models.quant_label(cfg, p))
+        # (the "load-options" the model that runs now was asked for: a swap spawns with the set remembered for it
+        #  under its config's name, and this is the set a request's compare starts from)
+        self._load_options = dict(self._load_options_map.get(Path(self.config_path).name) or {}) \
+            if self.config_path else {}
         args = [str(x) for x in cfg.get("args") or []]
         self.model_dir, self.trained_context, self.dspark, self.lookup = None, None, None, None
         tc_flags = ("--glm-pack", "--gguf", "--model", "-m") if models.family(cfg) == "ling" else ("--glm-pack", "--gguf")
@@ -4059,6 +4069,9 @@ class Service:
         a = self.start_args
         old_p = Path(self.config_path).resolve() if self.config_path else None
         old_engine, was_unloaded = self.engine, self.unloaded
+        # (a model the request asked load-options of is remembered with them: loading it - a swap, or the same
+        #  model's own reload - spawns with HY4_PP in its env and the vision state the set asks for)
+        cfg = self.load_options_cfg(cfg, self._load_options_map.get(p.name))
         parts = maya_parts(a, cfg, p)                    # (a ValueError here: the 409, nothing has changed yet)
         try:
             new_hub = hub_from_config(cfg, a.mcp_config)
@@ -4147,6 +4160,105 @@ class Service:
                   f"chat: {', '.join(hub.servers)}", flush=True)
             hub.start()
             atexit.register(hub.close)                   # the servers Strata started end with it
+
+    # ------------------------------------------------------ the request's "load-options" (serve/load_options.py)
+    def load_options_apply(self, opts: dict | None, cfg: dict | None = None) -> dict:
+        """A request's "load-options" for the model running now, converged synchronously: `opts` (as serve/load_options
+        parse returned it, None when the body has none) merges into this model's desired set - the merge is sticky - and
+        when the loaded engine diverges from that set, the same config is loaded again in this process with the options
+        applied (the _swap_run discipline: every FIFO place held while the model changes, the old engine put back with
+        the desired set if the reload fails).  The caller runs this BEFORE the request takes a FIFO place of its own:
+        the reload holds every place itself (a request that already holds one would deadlock with it).  A no-op only
+        records the set.  Returns the desired set in effect; a ValueError is the request's 400, a failed reload is
+        raised as one (JobError 503: the model that ran goes on serving, no retry by itself)."""
+        if opts is None:
+            return dict(self._load_options)
+        p = Path(self.config_path) if self.config_path else None
+        if p is None:                                     # (the mock start, or --config left out: nothing to reload)
+            raise ValueError("load-options: this server runs without a model config, so there is nothing to reload")
+        cfg = cfg if cfg is not None else models.read(p)
+        desired = load_options.merge(self._load_options_map.get(p.name), opts)
+        loaded = self.load_options_loaded()
+        self._load_options_check(cfg, desired, loaded["vision"])
+        if not load_options.needs_reload(desired, loaded):
+            self._load_options_remember(p.name, desired)
+            return desired
+        # (the same one-at-a-time discipline as _switch: the checks and the in-flight marker together, then the
+        #  reload itself - model_restart says a load is on, so a second one is refused, not interleaved)
+        with self._switch_lock:
+            self._restart_busy()
+            old = self._load_options_map.get(p.name)
+            self._load_options_remember(p.name, desired)  # (the swap spawns with the set its target is remembered with)
+            self.model_restart = {"to": p.name, "why": "load-options", "started": time.time()}
+        try:
+            self._swap_run(p, cfg)
+        except Exception as e:  # noqa: BLE001 - the swap put the old engine back; the error goes to the request
+            self._load_options_remember(p.name, old)       # (the engine and the desired set go back together)
+            raise JobError(503, f"the load-options reload failed: {e}") from e
+        finally:
+            self.model_restart = None
+        return desired
+
+    def load_options_set(self, name: str, opts: dict | None) -> dict:
+        """A request's "load-options" for an installed model that is not running (its config file's name, as
+        _mapi_target resolves a request's `model` to one): checked against that model's config and remembered, so the
+        switch to it spawns with them and needs no reload of its own - no engine is touched here.  Returns the
+        desired set now in effect for that model."""
+        p = self._model_path(name)
+        desired = load_options.merge(self._load_options_map.get(p.name), opts)
+        self._load_options_check(models.read(p), desired)
+        self._load_options_remember(p.name, desired)
+        return desired
+
+    def load_options_cfg(self, cfg: dict, opts: dict | None) -> dict:
+        """The config a load with these "load-options" spawns: a copy with HY4_PP in its env (child_env exports it into
+        the engine's environment, the spawn the engine restarts from) and vision as the options say - the Models page's
+        own Images switch per family (the config's "vision"/"vision_off" entry, or the engine's --vision flag; models.
+        apply).  None or {}: the config as it is, not a copy."""
+        if not opts:
+            return cfg
+        out = dict(cfg)
+        env = load_options.export_env(opts)
+        if env:
+            out["env"] = {**(out.get("env") or {}), **env}
+        if "vision" in opts:
+            out = models.apply(out, {"images": bool(opts["vision"])})
+        return out
+
+    def load_options_loaded(self) -> dict:
+        """The "load-options" the engine running now was actually loaded with (the compare's "loaded" side): vision
+        from the Service's encoder or the engine's own tower (its INFO vision= - "off" is none), HY4_PP from the
+        environment it was spawned with (StrataEngine keeps the spawn tuple; an engine without one - the mock - was
+        spawned with none, and none means off)."""
+        info = getattr(self.engine, "info", None) or {}
+        tower = info.get("vision")
+        spawn = getattr(self.engine, "spawn", None)
+        env = spawn[4] if isinstance(spawn, tuple) and len(spawn) > 4 else None
+        return {"vision": self.vision is not None or (tower is not None and str(tower) not in ("off", "0", "False")),
+                "HY4_PP": (env or {}).get("HY4_PP")}
+
+    def _load_options_check(self, cfg: dict, desired: dict, tower: bool = False):
+        """The request's own errors, before anything is torn down: an impossible pair on an hy4 model (vision and
+        HY4_PP together), and a model with no vision encoder at all (neither an mmproj file nor the engine's own
+        tower) - both the 400 of load_options.conflict / vision_capability, not a silent half-applied reload.  The
+        engine is never touched when one of these raises."""
+        why = load_options.conflict(models.family(cfg) == load_options.HY4_FAMILY, desired)
+        if why:
+            raise ValueError(why)
+        if desired.get("vision") is True and \
+                not load_options.vision_capability(bool(models.choices(cfg).get("images")), tower):
+            raise ValueError("load-options: vision: this model has no vision encoder (neither an mmproj file nor the "
+                             "engine's own tower)")
+
+    def _load_options_remember(self, name: str, desired: dict | None):
+        """Remember `desired` (None: nothing asked, none remembered) as the "load-options" of the config file `name`;
+        the model running now carries the same set as its own (Service.remodel re-reads it from here after a swap)."""
+        if desired:
+            self._load_options_map[name] = dict(desired)
+        else:
+            self._load_options_map.pop(name, None)
+        if self.config_path and Path(self.config_path).name == name:
+            self._load_options = dict(desired or {})
 
     def delete_model(self, name, files: bool = False, dry_run: bool = False, then=None) -> dict:
         """The Models page's Delete: the config `name` off the list (models.delete), with `files` what its setup
