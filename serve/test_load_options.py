@@ -81,11 +81,14 @@ class Export(unittest.TestCase):
         self.assertEqual(LO.export_env({"HY4_PP": True}), {"HY4_PP": "1"})
         self.assertEqual(LO.export_env({"HY4_PP": False}), {"HY4_PP": "0"})
 
-    def test_nothing_and_vision_only_give_no_env(self):
+    def test_vision_to_env(self):
+        self.assertEqual(LO.export_env({"vision": True}), {"HY4_VISION": "1"})
+        self.assertEqual(LO.export_env({"vision": False}), {"HY4_VISION": "0"})
+
+    def test_nothing_gives_no_env(self):
         self.assertEqual(LO.export_env(None), {})
         self.assertEqual(LO.export_env({}), {})
-        self.assertEqual(LO.export_env({"vision": True}), {})     # (vision is not an env var)
-        self.assertEqual(LO.export_env({"vision": True, "HY4_PP": True}), {"HY4_PP": "1"})
+        self.assertEqual(LO.export_env({"vision": True, "HY4_PP": True}), {"HY4_VISION": "1", "HY4_PP": "1"})
 
 
 class Compare(unittest.TestCase):

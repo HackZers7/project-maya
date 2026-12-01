@@ -321,6 +321,7 @@ class Loaded(Harness):
         cfg = M.read(self.cfg)
         out = self.svc.load_options_cfg(cfg, {"HY4_PP": True, "vision": False})
         self.assertEqual(out["env"]["HY4_PP"], "1")
+        self.assertEqual(out["env"]["HY4_VISION"], "0")               # (maya-hy4 reads it as --vision's default)
         self.assertNotIn("vision", out)
         self.assertIn("vision_off", out)
         self.assertEqual(cfg, M.read(self.cfg))                       # (the config on disk as it was)

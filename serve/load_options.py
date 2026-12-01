@@ -10,9 +10,11 @@ JSON booleans; anything else is the request's own error, before any reload work 
   merge(stored, incoming)   the sticky desired set: the stored keys with the incoming ones over-written, as a new
                       dict (a request without the field leaves the desired state as it is; rolling back is an
                       explicit request with the opposite boolean).
-  export_env(opts)    the engine environment the options call for: HY4_PP as "1"/"0", only when the key is present
-                      (the engine keeps PP off with the variable unset).  vision is not an environment variable -
-                      it is handled config-side, so it never appears here.
+  export_env(opts)    the engine environment the options call for: HY4_PP and HY4_VISION as "1"/"0", each only when
+                      its key is present (the engine keeps PP off with the variable unset, and reads HY4_VISION as
+                      --vision's default - an engine that has no such option ignores it).  vision is additionally
+                      handled config-side (models.apply), so a family whose vision is the server's own encoder -
+                      which no engine variable could reach - flips too.
   needs_reload(desired, loaded)   a semantic compare, not a textual one: does any key the request asked for
                       diverge from the loaded state (`loaded`: the same shape, describing what actually runs)?
                       A key absent from the desired set is not enforced.  Equivalences: unset HY4_PP means PP off,
@@ -57,12 +59,18 @@ def merge(stored: dict | None, incoming: dict | None) -> dict:
 
 
 def export_env(opts: dict | None) -> dict:
-    """The engine environment the options call for: HY4_PP as "1"/"0", only when the key is present - unset stays
-    unset (the engine keeps PP off with no variable, and "0" would only add its own INFO line).  vision is not an
-    environment variable, so a desired vision state does not appear here."""
-    if not opts or "HY4_PP" not in opts:
-        return {}
-    return {"HY4_PP": "1" if opts["HY4_PP"] else "0"}
+    """The engine environment the options call for: HY4_PP and HY4_VISION as "1"/"0", each only when its key is
+    present - unset stays unset (the engine keeps PP off with no variable, and "0" would only add its own INFO
+    line).  maya-hy4 reads HY4_VISION as --vision's default (the flag wins); an engine with no such option never
+    reads it, so the export is safe for every family."""
+    out = {}
+    if not opts:
+        return out
+    if "HY4_PP" in opts:
+        out["HY4_PP"] = "1" if opts["HY4_PP"] else "0"
+    if "vision" in opts:
+        out["HY4_VISION"] = "1" if opts["vision"] else "0"
+    return out
 
 
 def needs_reload(desired: dict | None, loaded: dict | None) -> bool:

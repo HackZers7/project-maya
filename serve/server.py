@@ -4229,10 +4229,11 @@ class Service:
         return desired
 
     def load_options_cfg(self, cfg: dict, opts: dict | None) -> dict:
-        """The config a load with these "load-options" spawns: a copy with HY4_PP in its env (child_env exports it into
-        the engine's environment, the spawn the engine restarts from) and vision as the options say - the Models page's
-        own Images switch per family (the config's "vision"/"vision_off" entry, or the engine's --vision flag; models.
-        apply).  None or {}: the config as it is, not a copy."""
+        """The config a load with these "load-options" spawns: a copy with HY4_PP and HY4_VISION in its env (child_env
+        exports them into the engine's environment, the spawn the engine restarts from; maya-hy4 reads HY4_VISION as
+        --vision's default) and vision as the options say - the Models page's own Images switch per family (the
+        config's "vision"/"vision_off" entry, or the engine's --vision flag; models.apply).  None or {}: the config
+        as it is, not a copy."""
         if not opts:
             return cfg
         out = dict(cfg)
