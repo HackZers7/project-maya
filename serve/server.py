@@ -61,6 +61,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
 from serve import ds4_vision, gpu_map, hy4_vision, ling_vision, loop_guard, mm3_vision, model_api, model_pull, models, savings  # noqa: E402
+from serve import load_options  # noqa: E402  the "load-options" field's pure parts: the desired set, the engine env, the compare
 from serve import attach, mixed_gpus  # noqa: E402
 from serve import glm_link  # noqa: E402  GLM on an AMD APU + an NVIDIA card ("mixed_gpus")
 
@@ -3208,6 +3209,12 @@ class Service:
         self.unloaded = False                            # the engine was ended by the idle unload (not by a crash)
         self._engine_start = threading.Lock()            # ensure_engine: one start, also with --parallel's requests
         self._switch_lock = threading.Lock()             # switch_model: the checks and the in-flight marker, one at a time
+        self._switch_cv = threading.Condition(self._switch_lock)  # wait for the marker to clear (no FIFO place held)
+        # "load-options": the desired set for the model running now (None-equivalent: {} - none was asked) and every
+        # model's, keyed by the config file's name (the same identity /models/load and the listing's "file" use).
+        # In-memory only: a restart returns every model to its config's own settings; nothing is written to disk.
+        self._load_options = {}
+        self._load_options_map = {}
         self.updater = Updater(MAYA_VERSION)             # About > Updates: a newer release, and updating to it
         self._derive_stop_state()
 
@@ -3509,6 +3516,10 @@ class Service:
             self.config_path = str(Path(a.config).resolve())
             p = Path(self.config_path)
             self.savings = savings.Ledger(savings.ledger_path(p), p.name, self.model, models.quant_label(cfg, p))
+        # (the "load-options" the model that runs now was asked for: a swap spawns with the set remembered for it
+        #  under its config's name, and this is the set a request's compare starts from)
+        self._load_options = dict(self._load_options_map.get(Path(self.config_path).name) or {}) \
+            if self.config_path else {}
         args = [str(x) for x in cfg.get("args") or []]
         self.model_dir, self.trained_context, self.dspark, self.lookup = None, None, None, None
         tc_flags = ("--glm-pack", "--gguf", "--model", "-m") if models.family(cfg) == "ling" else ("--glm-pack", "--gguf")
@@ -4014,14 +4025,18 @@ class Service:
             try:
                 self._swap_run(p, cfg)
             finally:
-                self.model_restart = None
+                with self._switch_cv:
+                    self.model_restart = None
+                    self._switch_cv.notify_all()
             return {"to": p.name, "model": cfg.get("model_name") or "", "restarts": False}
 
         def run_swap():
             try:
                 self._swap_run(p, cfg)
             finally:
-                self.model_restart = None
+                with self._switch_cv:
+                    self.model_restart = None
+                    self._switch_cv.notify_all()
         threading.Thread(target=run_swap, daemon=True, name=f"maya-switch-{p.stem}").start()
         return {"to": p.name, "model": cfg.get("model_name") or "", "restarts": False}
 
@@ -4048,17 +4063,22 @@ class Service:
         os.utime(p)
         return p, cfg
 
-    def _swap_run(self, p: Path, cfg: dict):
+    def _swap_run(self, p: Path, cfg: dict, rollback_opts: dict | None = None):
         """The in-process replacement (model_restart says a switch is in flight; the checks are done): everything
         the new model needs is built first, while the engine that ran still holds the GPUs - then all FIFO places
         are held (the request in flight finishes, new ones wait), the old engine ends (its conversation saved on
         QUIT, the GPU memory waited back), the new engine spawns and the Service's per-model state is rebuilt
         around it (Service.remodel).  A failure at any of it - the spawn, the vision, the rebuild, the MCP servers -
         puts the model that ran back (its engine restarted from its own spawn, its state rebuilt from its config)
-        and raises: the server keeps serving it, the error reaches the answer that asked for the swap."""
+        and raises: the server keeps serving it, the error reaches the answer that asked for the swap.
+        rollback_opts (a load-options reload): the set to remember before the rollback rebuilds the old engine, so
+        its vision and spawn env match the state that was running, not the bare on-disk config."""
         a = self.start_args
         old_p = Path(self.config_path).resolve() if self.config_path else None
         old_engine, was_unloaded = self.engine, self.unloaded
+        # (a model the request asked load-options of is remembered with them: loading it - a swap, or the same
+        #  model's own reload - spawns with HY4_PP in its env and the vision state the set asks for)
+        cfg = self.load_options_cfg(cfg, self._load_options_map.get(p.name))
         parts = maya_parts(a, cfg, p)                    # (a ValueError here: the 409, nothing has changed yet)
         try:
             new_hub = hub_from_config(cfg, a.mcp_config)
@@ -4088,6 +4108,8 @@ class Service:
                     pid = getattr(getattr(engine, "proc", None), "pid", None)
                     if pid is not None:
                         wait_gpu_release(pid)
+                if rollback_opts is not None:
+                    self._load_options_remember(p.name, rollback_opts)
                 self._swap_back(e, p.name, old_engine, old_p, was_unloaded)
                 raise
             print(f"[maya] {p.name} is running", flush=True)
@@ -4113,14 +4135,16 @@ class Service:
     def _swap_back(self, why: Exception, name: str, old_engine, old_p: Path | None, was_unloaded: bool):
         """The swap failed at any point after the teardown: the engine that ran is started again (its spawn is its
         own) - or left unloaded, if that is how it was - and the Service's per-model state is rebuilt from its
-        config, whatever half of the new one the rebuild had already written.  If even that fails, the server stays
-        up and its requests say the engine is down (Service.ensure_engine tries it again per request)."""
+        config with the load-options remembered for it, whatever half of the new one the rebuild had already
+        written.  If even that fails, the server stays up and its requests say the engine is down
+        (Service.ensure_engine tries it again per request)."""
         print(f"[maya] the swap to {name} failed: {why} - the model that ran goes on", flush=True)
         try:
             self.engine = old_engine                     # (the Service runs it again, whatever the rebuild had set)
             if not was_unloaded:
                 old_engine.restart()
             old_cfg = models.read(old_p) if old_p is not None and old_p.is_file() else {}
+            old_cfg = self.load_options_cfg(old_cfg, self._load_options_map.get(old_p.name) if old_p else None)
             old_parts = maya_parts(self.start_args, old_cfg, old_p) \
                 if old_p is not None and old_p.is_file() else None
             old_vision = old_parts.make_vision(old_engine) \
@@ -4147,6 +4171,113 @@ class Service:
                   f"chat: {', '.join(hub.servers)}", flush=True)
             hub.start()
             atexit.register(hub.close)                   # the servers Strata started end with it
+
+    # ------------------------------------------------------ the request's "load-options" (serve/load_options.py)
+    def load_options_apply(self, opts: dict | None, cfg: dict | None = None) -> dict:
+        """A request's "load-options" for the model running now, converged synchronously: `opts` (as serve/load_options
+        parse returned it, None when the body has none) merges into this model's desired set - the merge is sticky - and
+        when the loaded engine diverges from that set, the same config is loaded again in this process with the options
+        applied (the _swap_run discipline: every FIFO place held while the model changes, the old engine put back with
+        the desired set if the reload fails).  The caller runs this BEFORE the request takes a FIFO place of its own:
+        the reload holds every place itself (a request that already holds one would deadlock with it).  A no-op only
+        records the set.  A second request during a reload waits for the in-flight marker to clear (no FIFO place of
+        its own), then decides from the state it finds what is left to converge.  Returns the desired set in effect;
+        a ValueError is the request's 400, a failed reload is raised as one (JobError 503: the model that ran goes on
+        serving, no retry by itself)."""
+        if opts is None:
+            return dict(self._load_options)
+        # (a reload holds every FIFO place; the wait below must not take one, or it would deadlock with that reload)
+        with self._switch_cv:
+            while getattr(self, "model_restart", None):
+                self._switch_cv.wait()
+            p = Path(self.config_path) if self.config_path else None
+            if p is None:                                 # (the mock start, or --config left out: nothing to reload)
+                raise ValueError("load-options: this server runs without a model config, so there is nothing to reload")
+            cfg = cfg if cfg is not None else models.read(p)
+            desired = load_options.merge(self._load_options_map.get(p.name), opts)
+            loaded = self.load_options_loaded()
+            self._load_options_check(cfg, desired, loaded["vision"])
+            if not load_options.needs_reload(desired, loaded):
+                self._load_options_remember(p.name, desired)
+                return desired
+            # (the same one-at-a-time discipline as _switch: the checks and the in-flight marker together, then the
+            #  reload itself - outside this lock, since the reload holds every FIFO place while other requests wait)
+            self._restart_busy()
+            old = self._load_options_map.get(p.name)
+            self._load_options_remember(p.name, desired)  # (the swap spawns with the set its target is remembered with)
+            self.model_restart = {"to": p.name, "why": "load-options", "started": time.time()}
+        try:
+            self._swap_run(p, cfg, rollback_opts=old)
+        except Exception as e:  # noqa: BLE001 - the swap put the old engine back; the error goes to the request
+            self._load_options_remember(p.name, old)       # (the engine and the desired set go back together)
+            raise JobError(503, f"the load-options reload failed: {e}") from e
+        finally:
+            with self._switch_cv:
+                self.model_restart = None
+                self._switch_cv.notify_all()
+        return desired
+
+    def load_options_set(self, name: str, opts: dict | None) -> dict:
+        """A request's "load-options" for an installed model that is not running (its config file's name, as
+        _mapi_target resolves a request's `model` to one): checked against that model's config and remembered, so the
+        switch to it spawns with them and needs no reload of its own - no engine is touched here.  Returns the
+        desired set now in effect for that model."""
+        p = self._model_path(name)
+        desired = load_options.merge(self._load_options_map.get(p.name), opts)
+        self._load_options_check(models.read(p), desired)
+        self._load_options_remember(p.name, desired)
+        return desired
+
+    def load_options_cfg(self, cfg: dict, opts: dict | None) -> dict:
+        """The config a load with these "load-options" spawns: a copy with HY4_PP and HY4_VISION in its env (child_env
+        exports them into the engine's environment, the spawn the engine restarts from; maya-hy4 reads HY4_VISION as
+        --vision's default) and vision as the options say - the Models page's own Images switch per family (the
+        config's "vision"/"vision_off" entry, or the engine's --vision flag; models.apply).  None or {}: the config
+        as it is, not a copy."""
+        if not opts:
+            return cfg
+        out = dict(cfg)
+        env = load_options.export_env(opts)
+        if env:
+            out["env"] = {**(out.get("env") or {}), **env}
+        if "vision" in opts:
+            out = models.apply(out, {"images": bool(opts["vision"])})
+        return out
+
+    def load_options_loaded(self) -> dict:
+        """The "load-options" the engine running now was actually loaded with (the compare's "loaded" side): vision
+        from the Service's encoder or the engine's own tower (its INFO vision= - "off" is none), HY4_PP from the
+        environment it was spawned with (StrataEngine keeps the spawn tuple; an engine without one - the mock - was
+        spawned with none, and none means off)."""
+        info = getattr(self.engine, "info", None) or {}
+        tower = info.get("vision")
+        spawn = getattr(self.engine, "spawn", None)
+        env = spawn[4] if isinstance(spawn, tuple) and len(spawn) > 4 else None
+        return {"vision": self.vision is not None or (tower is not None and str(tower) not in ("off", "0", "False")),
+                "HY4_PP": (env or {}).get("HY4_PP")}
+
+    def _load_options_check(self, cfg: dict, desired: dict, tower: bool = False):
+        """The request's own errors, before anything is torn down: an impossible pair on an hy4 model (vision and
+        HY4_PP together), and a model with no vision encoder at all (neither an mmproj file nor the engine's own
+        tower) - both the 400 of load_options.conflict / vision_capability, not a silent half-applied reload.  The
+        engine is never touched when one of these raises."""
+        why = load_options.conflict(models.family(cfg) == load_options.HY4_FAMILY, desired)
+        if why:
+            raise ValueError(why)
+        if desired.get("vision") is True and \
+                not load_options.vision_capability(bool(models.choices(cfg).get("images")), tower):
+            raise ValueError("load-options: vision: this model has no vision encoder (neither an mmproj file nor the "
+                             "engine's own tower)")
+
+    def _load_options_remember(self, name: str, desired: dict | None):
+        """Remember `desired` (None: nothing asked, none remembered) as the "load-options" of the config file `name`;
+        the model running now carries the same set as its own (Service.remodel re-reads it from here after a swap)."""
+        if desired:
+            self._load_options_map[name] = dict(desired)
+        else:
+            self._load_options_map.pop(name, None)
+        if self.config_path and Path(self.config_path).name == name:
+            self._load_options = dict(desired or {})
 
     def delete_model(self, name, files: bool = False, dry_run: bool = False, then=None) -> dict:
         """The Models page's Delete: the config `name` off the list (models.delete), with `files` what its setup
@@ -6867,7 +6998,11 @@ def make_handler(svc: Service):
                 body = json.loads(self._body().decode() or "{}")
             except Exception:  # noqa: BLE001 - no body: the running model
                 body = {}
+            opts = load_options.parse(body) if op == "load" else None  # only load takes the field; unload ignores it
             name = (body or {}).get("model") or svc.model
+            if opts is not None:
+                self._llamacpp_model_options(name, opts)
+                return
             if name != svc.model:
                 other = model_api.find_config(svc.models_root(), name)
                 if op == "load" and other is not None:    # another installed model: the swap (a load on request)
@@ -6887,6 +7022,54 @@ def make_handler(svc: Service):
                 else:
                     self._json(200, {"model": name, "status": {"value": "unloaded"}})
                 return
+            if svc.engine_ready():
+                self._json(200, {"success": True, "model": name, "status": {"value": "loaded"}})
+                return
+            if not svc.fifo.acquire(blocking=True):
+                self._json(503, {"error": {"message": "the engine has no free place to start"}})
+                return
+            try:
+                svc.ensure_engine()
+            except Exception as e:  # noqa: BLE001 - the reason goes back to the caller
+                self._json(503, {"error": {"message": f"the engine did not start: {e}"}})
+                return
+            finally:
+                svc.fifo.release()
+            self._json(200, {"success": True, "model": name, "status": {"value": "loaded"}})
+
+        def _llamacpp_model_options(self, name, opts: dict):
+            """A /models/load carrying "load-options": answer only once the model is loaded with them.  The running
+            model (including another spelling of its config) converges here; another installed model gets its desired
+            set remembered before a swap in this thread - the reload itself holds every FIFO place, so nothing may
+            have taken one yet.  A field-less load keeps the background swap and its "loading" answer."""
+            if name == svc.model:
+                p, is_running = None, True
+            else:
+                p = model_api.find_config(svc.models_root(), name)
+                run = next((m for m in svc.model_listing() if m["running"]), None)
+                is_running = p is not None and run is not None and p.name == run["file"]
+            if is_running:
+                svc.load_options_apply(opts)
+            else:
+                if p is None:
+                    self._json(404, {"error": {"message": "model not found"}})
+                    return
+                if not self._mapi_gate(manage=True):
+                    return
+                previous = svc._load_options_map.get(p.name)   # (put back if the swap never starts the target)
+                svc.load_options_set(p.name, opts)    # its 400 must not be mistaken for a swap's 409
+                try:
+                    svc.swap_now(p.name)
+                except ValueError as e:
+                    svc._load_options_remember(p.name, previous)
+                    self._json(409, {"error": str(e)})
+                    return
+                except Exception as e:  # noqa: BLE001 - the model that ran keeps serving, the caller hears why
+                    svc._load_options_remember(p.name, previous)
+                    self._json(503, {"error": {"message": f"the swap to {model_api.public_name(p)} failed: {e}"}})
+                    return
+            # (a no-op never spawned, and an idle unload may have ended the engine: with load-options this answer
+            #  still waits for a READY model, exactly as a field-less load does - never "loaded" too early)
             if svc.engine_ready():
                 self._json(200, {"success": True, "model": name, "status": {"value": "loaded"}})
                 return
@@ -7918,7 +8101,15 @@ def make_handler(svc: Service):
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
 
+        def _take_options(self, req: dict) -> dict | None:
+            """The request's "load-options", taken out before the body reaches a translation layer: parse's strict
+            400s stay here; each caller still applies the set at its own point, so FIFO timing does not change."""
+            opts = load_options.parse(req)
+            req.pop("load-options", None)
+            return opts
+
         def _responses(self, req):
+            opts = self._take_options(req)                 # strict whitelist accepts the field; the server owns it
             owner = self._response_owner()
             try:
                 previous = req.get("previous_response_id")
@@ -7944,6 +8135,8 @@ def make_handler(svc: Service):
             sampling["_api"] = "openai"
             sampling["_responses"] = True
             svc.check_request(sampling)
+            if opts is not None:
+                svc.load_options_apply(opts)               # the HTTP thread converges, also for background answers
             if req.get("background"):
                 initial = new_response(svc.model, req, status="queued")
                 work = lambda cancel, rid: self._response_work(req, sampling, history, validation, owner, cancel, rid, False)
@@ -8015,6 +8208,7 @@ def make_handler(svc: Service):
                     Path(emb).unlink(missing_ok=True)
 
         def _openai(self, req):
+            opts = self._take_options(req)                 # the field is ours: the translation layer never sees it
             req = svc.with_shared(req, "openai")
             req["_api"] = "web" if req.get("strata_resume") is True else "openai"   # the Monitor's request table
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
@@ -8029,6 +8223,8 @@ def make_handler(svc: Service):
                 extra = svc.mcp.template_tools(exclude=own)       # the request's own tools win a name clash
                 use_mcp = bool(extra)
                 tools = (tools or []) + extra or None
+            if opts is not None:
+                svc.load_options_apply(opts)               # before prepare's image turns and run's FIFO place
             turn_mark("prepare_start")
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
             turn_mark("prepared")

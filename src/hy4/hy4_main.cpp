@@ -63,9 +63,10 @@
 // reads only the rest, when the sliding-window caches still hold the window before it (else all of it).  Keys:
 // temperature, top_p, top_k, min_p, seed, penalty_last_n / _repeat / _freq / _present, think_budget + think_end.
 //
-// Pictures (the pack's vision tower: on unless --vision off, `INFO vision=hy4 ...` then): `GENI <max_new> [keys] <file>
-// <ids>` - the file holds the prompt's pictures (see read_pics), each one's image tokens between its start and end of
-// image tokens taking its rows; the state is shared only where the same picture sits at the same place.
+// Pictures (the pack's vision tower: on unless --vision off or HY4_VISION=off, `INFO vision=hy4 ...` then):
+// `GENI <max_new> [keys] <file> <ids>` - the file holds the prompt's pictures (see read_pics), each one's image
+// tokens between its start and end of image tokens taking its rows; the state is shared only where the same picture
+// sits at the same place.
 //
 //   maya-hy4 --pack <model>/maya-hy4 --ids @prompt.txt [--gen N] [--gpus 0,1,...] [--max-context N] [--chunk N]
 //
@@ -2108,6 +2109,7 @@ int main(int argc, char** argv) {
     int n_more = 1, need = 1;   // (--draft-more / --draft-streak: the MTP block's drafts)
     float sure = 0.8f;
     std::string images, enc_rgb, enc_size, enc_out, kld_save;
+    bool vision_arg = false;   // (--vision given: it wins over HY4_VISION)
     int kv_stream = -1;  // --kv-streaming on: the indexed layers' rows beyond --kv-resident positions in host memory
                          // (auto, the default: where the context or more experts need it - see Options::kv_streaming)
     long long kv_res_arg = 0;
@@ -2177,6 +2179,7 @@ int main(int argc, char** argv) {
             const std::string v = next();
             o.vision = v != "off";
             o.vision_auto = false;
+            vision_arg = true;
         }
         else if (a == "--images") images = next();
         else if (a == "--kld-save") kld_save = next();
@@ -2221,6 +2224,20 @@ int main(int argc, char** argv) {
     }
     if (bench_layer >= 0) return bench_lane(o.pack, bench_layer, bench_n, bench_t);
     if (!enc_rgb.empty()) return encode_alone(o, enc_rgb, enc_size, enc_out);
+    if (!vision_arg) {   // HY4_VISION (the config's "env"): --vision's default from the environment - off/0: text
+        if (const char* v = std::getenv("HY4_VISION")) {   //  only; on/1: the tower, as --vision on; the flag wins
+            const std::string s = v;
+            if (s == "off" || s == "0") {
+                o.vision = false;
+                o.vision_auto = false;
+            } else if (s == "on" || s == "1") {
+                o.vision = true;
+                o.vision_auto = false;
+            } else {
+                std::fprintf(stderr, "HY4_VISION: on or off, not %s - ignored\n", v);
+            }
+        }
+    }
     if (!images.empty()) {
         o.vision = true;
         o.vision_auto = false;

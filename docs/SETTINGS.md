@@ -1608,6 +1608,68 @@ sum of the writes up to a visit stands in for the stream there, as the streams' 
 direction is then projected out at every visit's writes, as on the other models. A prompt is read in one chunk for the
 fit (up to 512 tokens: the fitting sets' prompts are well below that).
 
+## Model load options per request (`load-options`)
+
+A request can steer how its model is *loaded* - the engine's environment and whether the vision tower is on - with one
+top-level body key, `load-options` (a JSON object). It is accepted on `POST /models/load`, OpenAI's Chat Completions
+(`POST /v1/chat/completions`) and Responses (`POST /v1/responses`). Anthropic's Messages (`POST /v1/messages`) and
+Maya's model API (`/api/chat`, `/api/generate`) do not take it: there the key is not read and has no effect, as before. On the
+completion routes the options apply to the model the server has loaded - no per-request model choice is added.
+
+The object's keys are a strict, closed list: `vision` and `HY4_PP` today; extending it is an explicit code change. An
+unknown key is a 400. A value is strictly the JSON `true` or `false`; a string, a number or `null` is a 400, and so is
+`load-options` itself when it is not an object. Validation runs before any reload, on every route that takes the field.
+
+| Key | `true` | `false` |
+| --- | --- | --- |
+| `vision` | the model's vision tower must be active: the engine's own tower or the server's encoder | a text-only load: no vision |
+| `HY4_PP` | the Hy4 engine is spawned with `HY4_PP=1` (the two-GPU pipeline; it still stays off, with its `INFO PP: off (<reason>)` line, where a load-time gate does not hold) | the engine keeps PP off |
+
+Both keys also reach the engine as environment variables (`HY4_VISION` and `HY4_PP`, `1`/`0`): maya-hy4 reads
+`HY4_VISION` as `--vision`'s default, and a vision the server runs itself (the mmproj encoder) flips config-side, the
+Models page's Images switch. An engine that has no such variable never reads it.
+
+The options are sticky per model: the server remembers each model's desired set in memory, keyed by the model config,
+and merges into it only the keys a request carries - a request without `load-options` leaves the set as it is, and
+rolling a key back is an explicit request with the opposite boolean. The set dies with the server: a restart returns
+every model to its config defaults, and nothing is written to disk. A model swapped away and back is re-loaded with its
+remembered set at once, so it needs no second reload to converge.
+
+A completion request whose stored set differs from the model's loaded state is reloaded before it runs, synchronously:
+the engine is torn down and spawned again from the same config with the overrides, and the request then answers on the
+reloaded model. Concurrent requests wait on the same FIFO a hot swap uses, exactly as during a model switch. `POST
+/models/load` with the field waits for the model to be ready and reports `loaded` (or the error); without it, the
+endpoint keeps its background swap and its status answer. A request whose set already matches the loaded state
+restarts nothing.
+
+If the reload fails, both the engine and the desired set go back to their pre-request values: the initiating request
+gets a 5xx, and later requests keep running on the old parameters - there is no automatic retry.
+
+Two requests are a 400 before any reload:
+
+- `vision: true` together with `HY4_PP: true` on a Hy4 model: the engine turns PP off anyway when a vision tower is
+  loaded, so the pair is refused rather than loaded out of the two.
+- `vision: true` for a model with no vision capability - neither an mmproj encoder nor an in-pack tower - rather than a
+  silent text-only load.
+
+`HY4_PP` on a model that is not Hy4 is not an error: it is proxied into the engine's environment, where nothing reads
+it, so it has no effect.
+
+**Unset `HY4_PP` means the serial loop, not PP on.** The engine enables the two-stage pipeline only when `HY4_PP` is set
+to a truthy value; with the variable absent it runs the serial loop and prints no `INFO PP:` line at all. So a
+`load-options` object that leaves `HY4_PP` out does not turn PP on - the engine keeps whatever the model config's `env`
+has (still the serial loop when the config has none).
+
+One `POST /models/load` body with the field (a completion route takes the same object beside its own fields, and the
+options apply to the loaded model):
+
+```json
+{
+  "model": "hy4-flash-maya-xs",
+  "load-options": {"vision": false, "HY4_PP": true}
+}
+```
+
 ## DeepSeek: tensor parallel 2 on Maya's own quants
 
 `--tp n` splits each expert's FFN between the group's GPUs, and a GGUF's experts split only in whole blocks of their
@@ -2750,7 +2812,7 @@ Engine options, in the config's `"args"`:
 | `--eos` | the GGUF's | the token ids that end an answer |
 | `--kv` | `auto` | the latent cache's rows: `f16`, `q8` (8 bits: 58% of the VRAM a position), or `auto` - F16 where the context fits in VRAM with it, the 8-bit rows where it fits only with them (any layout: one GPU, the layer split, tensor parallel) |
 | `--snap-every` | 0 (off) | restore points every N positions (a multiple of 4, at least 512): a prompt that leaves the conversation where the rings no longer reach is read from the latest one before it instead of from 0 (above) |
-| `--vision` | on when the pack has the tower | `off`: text only, and no room kept for pictures on the main GPU; `on`: an error when the pack has no tower |
+| `--vision` | on when the pack has the tower (`HY4_VISION` sets the default) | `off`: text only, and no room kept for pictures on the main GPU; `on`: an error when the pack has no tower |
 | `--images` | - | with `--ids`: a pictures file (the server's GENI file, `MMI1`) for the prompt's image spans |
 
 A request's `spec` (0 / 1) turns the drafts off or on for it.
@@ -2766,6 +2828,7 @@ A request's `spec` (0 / 1) turns the drafts off or on for it.
 | `HY4_Q4X_GB` | the free RAM, a quarter of the RAM at most | the RAM the 4-bit copies take at most, in GB |
 | `HY4_LANE_NT` | 32 | the CPU lane: a prompt's tokens an expert's weights are read once for (1-64) |
 | `HY4_RAM_HEADROOM_GB` | max(8, a tenth of the RAM) | a GPU that shares the PC's memory (Strix Halo / Gorgon Halo, Linux): the memory (GB) the engine leaves the system and the other programs - what the RAM has available beyond it is the model's |
+| `HY4_VISION` | on (when the pack has the tower) | `--vision`'s default from the environment: `off` (or `0`): text only, no room kept for pictures; `on` (or `1`): the tower, an error when the pack has none - so the config's `env` (or a request's `load-options`) turns the pictures off without an argument; a `--vision` in the config's `args` wins |
 | `HY4_VISION_F32` | off | the vision tower's attention products in F32 instead of TF32 (a little slower where TF32 is faster) |
 | `HY4_TP_HELPER` | by speed | tensor parallel: `0` no expert share for the GPUs outside the group; `k`: k slices each (as their VRAM allows) |
 | `HY4_TP_EXPERTS` | by the blocks | tensor parallel: `unsplit` every routed expert on one GPU, `slices` a slice of every expert on each GPU; unset: unsplit where the slices would hold a tenth or more of zero blocks (4 or 5 GPUs with 256-value blocks) |
