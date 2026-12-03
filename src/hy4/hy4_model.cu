@@ -9315,6 +9315,9 @@ struct Model::Impl {
     } pp;
     int eg_wslot = 0;                    // (HY4_PP: the Engram set the lookups write - engram_row)
     const int* pp_hpos = nullptr;        // (HY4_PP: the head's chunk's positions - mtp_catch_up)
+    // (HY4_PP: told as each chunk's head completes, on the caller's thread - the serve loop's PP lines, which the
+    //  serial path prints between its chunk calls; unset: none)
+    std::function<void(int)> pp_prog;
     // (HY4_PP) at the load's end, after the warm-up: the gates that hold for the whole run, the buffers, one INFO
     // line.  HY4_PP unset: nothing (no line), the serial loop
     bool pp_init(std::string& err) {
@@ -9725,6 +9728,7 @@ struct Model::Impl {
             CK(cudaSetDevice(hg.dev));
             CK(cudaEventRecord(pp.ev_head[k & 1], hg.s));
             pp_post(pp.headq, k);
+            if (pp_prog) pp_prog(off[(size_t) k] + cT[(size_t) k]);   // (chunk k read: the caller's PP line)
             return true;
         };
         auto run = [&]() -> bool {
@@ -11381,6 +11385,7 @@ int Model::row_top(int r) const { return m->row_top(r); }
 int64_t Model::max_ctx() const { return m->o.max_ctx; }
 int Model::chunk() const { return m->Tc; }
 bool Model::pipelines(int n) const { return m->pp_would(n); }
+void Model::set_pp_progress(std::function<void(int)> f) { m->pp_prog = std::move(f); }
 int Model::tensor_parallel() const { return std::max(1, m->tp); }
 bool Model::draft(int tok, int64_t pos, int n, float floor, std::vector<int>& d, std::vector<float>& c,
                   std::string& err, int base, float sure) {

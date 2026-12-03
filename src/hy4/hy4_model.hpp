@@ -12,6 +12,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -189,6 +190,10 @@ public:
     /// (HY4_PP) whether a forward of n prompt tokens now would take HY4_PP's pipelined path (its gates, side-effect
     /// free; false with HY4_PP unset) - the server reads such a prompt in one forward instead of a chunk a call
     bool pipelines(int n) const;
+    /// (HY4_PP) f called on the forward's own thread as each chunk of a pipelined forward completes, with the
+    /// forward's tokens read so far - the progress the serial path's chunk calls report between them (the server's
+    /// PP lines).  Unset: no calls
+    void set_pp_progress(std::function<void(int)> f);
     /// the GPUs a layer is split over (tensor parallel: 2 or more; 1: the layer split or one GPU)
     int tensor_parallel() const;
     int eos() const;

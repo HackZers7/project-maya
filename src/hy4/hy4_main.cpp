@@ -1292,6 +1292,15 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         //  a pipelined body is not stopped part way.  Unset, or not pipelined: a chunk a call as before)
         const bool pp_body = body > from && body - from > (size_t) C && m.pipelines((int) (body - from));
         if (pp_body && in.stop.load()) cancel = true;
+        // (HY4_PP: the pipelined body is one forward - its chunks' PP lines come from the model's callback, the same
+        //  line the loop prints between its chunk calls, so the server's progress and watchdog see the read as it goes)
+        if (pp_body)
+            m.set_pp_progress([&](int done) {
+                const double ms = now() * 1e3 - t0;
+                std::printf("PP %zu %zu %.1f %.1f %zu\n", from + (size_t) done, r.ids.size(), ms,
+                            ms > 0 ? 1000.0 * (double) done / ms : 0.0, from);
+                std::fflush(stdout);
+            });
         for (size_t a = from; !cancel && a < r.ids.size();) {
             const int T = pp_body && a == from ? (int) (body - from)
                                                : (int) std::min<size_t>((size_t) C, (a < body ? body : r.ids.size()) - a);
@@ -1311,6 +1320,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                 break;
             }
         }
+        m.set_pp_progress(nullptr);   // (HY4_PP: this request's lines end with its read)
         dirty = true;   // (the caches' conversation is a new one now)
         const double t1 = now() * 1e3;
         if (!ok) {
