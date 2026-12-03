@@ -63,8 +63,11 @@ advance only over the chunks whose heads were confirmed done.
 ## When it runs
 
 PP runs only when, at the load: `HY4_PP=1`, not tensor parallel, **exactly two GPUs total** (`G.size() == 2`) and
-exactly two layer GPUs with the first GPU's layers a prefix of the trunk, the head on the first GPU, **no vision tower
-loaded**, no KV spill, and `HY4_PROF` / `HY4_DUMP` / `HY4_INJECT` / `HY4_EG_DUMP` and the DFly2 drafter off; and
+exactly two layer GPUs with the first GPU's layers a prefix of the trunk, the head on the first GPU, **a vision tower
+only where its picture room is lent by the prompt buffers** (`HY4_VISION_LEND` on, the default, and the buffers held
+even a shrunken picture's room; with `HY4_VISION_LEND=0`, or a room that did not fit the buffers, PP stays off - that
+room would share the head GPU's free VRAM with `hx`), no KV spill, and `HY4_PROF` / `HY4_DUMP` / `HY4_INJECT` /
+`HY4_EG_DUMP` and the DFly2 drafter off; and
 **both GPU-to-GPU directions selected a tested non-host transfer** (`peer_setup` chose `kXPeer`/`kXDriver`, not
 `kXHost` host staging - PP copies the stage hand-offs directly and has no host-staged path, so where upstream found
 the peer/driver copy unsafe, forced off, wrong or IOMMU-affected and fell back to host staging, PP stays off); and
@@ -83,8 +86,10 @@ The server (`--serve`) asks `Model::pipelines(n)` and, when it is true, hands th
 
 - A pipelined prompt body is read in one `forward` call; it is not cancelled part way (cancellation is checked before
   and after the body, as the serial path checks it between chunks).
-- Two stages only (a two-GPU layer split, exactly two GPUs). Three or more GPUs, tensor parallel, a loaded vision
-  tower, decode and verify windows keep the serial paths.
+- Two stages only (a two-GPU layer split, exactly two GPUs). Three or more GPUs, tensor parallel, a vision tower
+  whose picture room is not lent, decode and verify windows keep the serial paths.
+- With a vision tower, a forward that carries picture tokens reads serial (PP pipelines text-only prompt chunks), and
+  the picture's encode runs between forwards, on a drained stream, in the room lent by the prompt buffers.
 - PP transfers the stage hand-offs with a direct peer/driver copy and has no host-staged path, so it stays off where
   `peer_setup` selected host staging (`kXHost`) for either direction.
 - The extra `hx` buffer (~192 MB VRAM) and the stage-1 pinned buffers.

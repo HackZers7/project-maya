@@ -9347,7 +9347,13 @@ struct Model::Impl {
         if (prof || dump || inject || eg_dump) return off("HY4_PROF / HY4_DUMP / HY4_INJECT / HY4_EG_DUMP");
         if (df.on) return off("the DFly2 drafter");
         if (G.size() > 2) return off("more than two GPUs");
-        if (vis) return off("a vision tower is loaded");
+        // (HY4_PP + a vision tower: lend is the condition.  hx's own allocation and a picture's own-allocated room
+        //  share the head GPU's free VRAM - the plan leaves both to it - so a room that is NOT lent collides with hx
+        //  at request time.  A lent picture lives in the prompt-buffer arena and never touches that VRAM, so PP runs
+        //  with a lent tower.  vis_lent is final here: the vision load above ran before pp_init)
+        if (vis && !vis_lent)
+            return off("a vision tower whose picture room is not lent by the prompt buffers (HY4_VISION_LEND=0 or the "
+                       "room did not fit them)");
         // (HY4_PP: PP copies G[a].x <-> G[b].x directly with cudaMemcpyPeerAsync; the serial path routes a hand-off
         //  through host memory where peer_setup found the peer/driver copy unsafe, forced off, wrong or IOMMU-hit
         //  (xfer kXHost).  PP has no host-staged path, so it refuses unless both directions are a tested non-host

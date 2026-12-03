@@ -4,6 +4,12 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## Unreleased
+
+Hy4-Flash on a two-GPU layer split now runs the pipelined prompt prefill (`HY4_PP=1`) together with the vision tower, so a conversation with pictures no longer runs the whole engine without PP.
+
+- **Hy4-Flash: `HY4_PP=1` no longer turns off for a loaded vision tower.** The engine used to refuse PP for the whole run as soon as a vision tower was loaded. Now PP runs beside a tower whose picture room is lent by the prompt buffers (`HY4_VISION_LEND`, on by default): text prompts pipeline as before, a picture's encode runs between forwards, and a forward that carries picture tokens reads serial. PP still stays off, with the cause in its `INFO PP: off` line, where the room is not lent - `HY4_VISION_LEND=0`, or a prompt buffer too small for even a shrunken picture's room (that room and PP's `hx` buffer would share the head GPU's free VRAM). No new setting: `HY4_PP=1` alone enables the combination.
+
 ## v1.1.90 - 2026-12-02
 
 Maya now runs on Intel Arc graphics cards (preview): Inkling 2 Mini on a discrete Arc card, on Windows and on Linux through WSL2. On an Arc B580 with 12 GB of VRAM it writes answers at 34.2 tok/s and reads a 2K-token prompt at 1,119 tok/s on Windows. Also in this release: an opt-in prompt kernel for AMD Instinct MI300 / MI350 cards from the community.
