@@ -18,16 +18,16 @@ attached. Written in English; asserts external behaviour only (hashes, tokens, I
 
 **Blocked by:** 01 (phase 5 quotes the exact INFO reason string ticket 01 adds; the phases exercise its gates).
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Every phase has concrete commands, expected outputs and an explicit pass/fail criterion
-- [ ] Phase 0 starts from a bare machine: packages to install, versions to check, the exact cmake configure and
+- [x] Every phase has concrete commands, expected outputs and an explicit pass/fail criterion
+- [x] Phase 0 starts from a bare machine: packages to install, versions to check, the exact cmake configure and
       build commands, the unit-test targets to run
-- [ ] Phase 1 covers both cases: pack already has the mmproj, and the repack path (with the slot-invalidation note)
-- [ ] Phase 2 uses the repo's documented `HY4_LOGIT_HASH` methodology and states the > 2-chunk prompt requirement
-- [ ] Phase 3 lists the four requests in order and what the log must show for each (PP lines, serial picture
+- [x] Phase 1 covers both cases: pack already has the mmproj, and the repack path (with the slot-invalidation note)
+- [x] Phase 2 uses the repo's documented `HY4_LOGIT_HASH` methodology and states the > 2-chunk prompt requirement
+- [x] Phase 3 lists the four requests in order and what the log must show for each (PP lines, serial picture
       forward, slot restore, no re-encode)
-- [ ] Phase 4 names the control prompt and the comparison against `main`
-- [ ] Phase 5 quotes the exact INFO reason from ticket 01
-- [ ] The failure protocol (point cause vs deep cause, revert path) is written out
-- [ ] A reader with no conversation context can execute it top to bottom
+- [x] Phase 4 names the control prompt and the comparison against `main`
+- [x] Phase 5 quotes the exact INFO reason from ticket 01
+- [x] The failure protocol (point cause vs deep cause, revert path) is written out
+- [x] A reader with no conversation context can execute it top to bottom
