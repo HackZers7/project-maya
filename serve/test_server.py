@@ -2581,6 +2581,24 @@ class VisionFootprint(unittest.TestCase):
         self.assertIn("--measure", run.call_args[0][0])
 
 
+class VisionArgs(unittest.TestCase):
+    """The encoder's command line from its config entry.  "gpu": false (the Docker deployment's CPU encoder) is a
+    bool, and a bool is an int in Python: it must not read as a card number - with --gpu the encoder put the mmproj
+    on the model's card and died on its last free MiB ("the vision encoder did not start")."""
+
+    def test_gpu_false_means_no_gpu_flag(self):
+        from serve.server import Vision
+        for g in (False, None):
+            v = Vision({"exe": "maya-vision", "mmproj": "m.gguf", "gpu": g}, start=False)
+            self.assertNotIn("--gpu", v.args, g)
+
+    def test_gpu_true_and_a_card_number_mean_gpu(self):
+        from serve.server import Vision
+        for g in (True, 0, 2):                              # (0: a pinned card, not falsy-off)
+            v = Vision({"exe": "maya-vision", "mmproj": "m.gguf", "gpu": g}, start=False)
+            self.assertIn("--gpu", v.args, g)
+
+
 class VisionRoomOnDemand(unittest.TestCase):
     """Inkling 2's encoder (maya-ik2 lends no memory): started when a picture arrives - on the GPU while its free
     memory holds the encoder, else on the CPU with no GPU visible - and ended once the request's pictures are read."""

@@ -28,3 +28,12 @@ compile) the encoder instead of trusting the image.
 Root cause, for the record: the live config (written 2026-11-24 by the pre-`37e9b559` deployment) had no `vision`
 key, so `vision_plan` saw `vcfg=None` and the server never created the encoder - no images, silently. The engine
 side was never the problem: the glm-pack serve loop answers GENI unconditionally (no `--vision` flag needed).
+
+Follow-up (same day, after the heal landed): the healed entry starts the encoder on the CPU (`"gpu": false`), and
+the encoder still died at start - `Vision.__init__`'s `isinstance(cfg.get("gpu"), int)` read json's `false` as a
+card number (a bool IS an int in Python), appended `--gpu`, and mtmd put the 1075 MiB mmproj on the model's card
+(574 MiB free: `cudaMalloc failed: out of memory`, "the vision encoder did not start"). Fixed in
+`serve/server.py` (the bool guard the other `gpu` readers already had) with a regression test in
+`serve/test_server.py` (`VisionArgs`). Verified end-to-end on the live deployment: `/models` reports
+`input_modalities: ["text", "image", "video"]`, and a red-square PNG through `/v1/chat/completions` came back
+"Red".

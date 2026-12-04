@@ -2346,7 +2346,11 @@ class Vision:
     def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True):
         # (no "model": no text model - Inkling 2's encoder reads its pictures from the mmproj alone)
         args = [cfg["exe"], "--mmproj", cfg["mmproj"]] + (["--model", cfg["model"]] if cfg.get("model") else [])
-        if cfg.get("gpu") is True or isinstance(cfg.get("gpu"), int):   # "gpu": <n> means GPU <n>: still --gpu
+        # "gpu": <n> means GPU <n>: still --gpu.  The bool guard is load-bearing: json's false is a bool and a bool
+        # is an int in Python, so "gpu": false (the Docker deployment's CPU encoder) read as a card number, the
+        # encoder got --gpu and put the mmproj on the model's card - and died on its last free MiB
+        g = cfg.get("gpu")
+        if g is True or (isinstance(g, int) and not isinstance(g, bool)):
             args.append("--gpu")
         if cfg.get("threads"):
             args += ["--threads", str(cfg["threads"])]
