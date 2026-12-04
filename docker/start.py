@@ -369,6 +369,21 @@ def manage_glm(cfg: str) -> None:
         if m:
             c["env"]["STRATA_GLM_ABLATE_LAYERS"] = m.group(1)
         say(f"[entrypoint] ablation on: {vec}" + (f", layers {c['env']['STRATA_GLM_ABLATE_LAYERS']}" if m else ""))
+    # a config written without a vision entry (a setup whose encoder build failed, or one from before the
+    # encoder was baked into the image) never gains one on its own: the setup runs only while the config file
+    # is missing, and the refresh below only adjusts an entry that is there. With MAYA_VISION=yes the entry
+    # the setup would have written is added here - the image's encoder and the shared vision files (linked
+    # into the quant's folder above). "vision_off" is the Models page's Images=off: the user's choice, kept.
+    if env["MAYA_VISION"] == "yes" and "vision" not in c and "vision_off" not in c:
+        exe = os.path.join(ROOT, "build-vision", "bin", "maya-vision")
+        mmproj = os.path.join(quant_dir, "vision", "mmproj-GLM-5.3-Flash-F16.gguf")
+        vocab = os.path.join(quant_dir, "vision", "GLM-5.3-Flash-vocab.gguf")
+        if os.path.isfile(exe) and os.path.isfile(mmproj) and os.path.isfile(vocab):
+            c["vision"] = {"exe": exe, "mmproj": mmproj, "model": vocab, "gpu": True}
+            say(f"[entrypoint] the kept configuration had no vision entry: added ({mmproj})")
+        else:
+            say("[entrypoint] note: MAYA_VISION=yes, but the image's encoder or the vision files are missing"
+                "\n[entrypoint]       - the model reads text only")
     if env["MAYA_VISION"] == "yes" and c.get("vision"):
         c["vision"]["gpu"] = False
         c["vision"]["threads"] = int(env["MAYA_VISION_THREADS"])
