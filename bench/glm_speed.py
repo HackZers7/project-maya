@@ -91,7 +91,7 @@ def main():
         d = tm.get("predicted_per_second")
         if d:
             dec.append(d)
-        print(f"decode  run{run}: {d:.2f} tok/s (gen {tm.get('predicted_n')}, wall {wall:.1f}s)", flush=True)
+        print(f"decode  run{run}: {f'{d:.2f}' if d else 'n/a'} tok/s (gen {tm.get('predicted_n')}, wall {wall:.1f}s)", flush=True)
 
         tm, wall = chat(args.port, long_prompt(args.long_tokens, tag), args.gen)
         p, d = tm.get("prompt_per_second"), tm.get("predicted_per_second")
@@ -100,8 +100,8 @@ def main():
         if d:
             lng.append(d)
         print(
-            f"long    run{run}: prefill {p:.2f} tok/s (prompt {tm.get('prompt_n')}), "
-            f"decode {d:.2f} tok/s (wall {wall:.1f}s)",
+            f"long    run{run}: prefill {f'{p:.2f}' if p else 'n/a'} tok/s (prompt {tm.get('prompt_n')}), "
+            f"decode {f'{d:.2f}' if d else 'n/a'} tok/s (wall {wall:.1f}s)",
             flush=True,
         )
 

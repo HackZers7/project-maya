@@ -1,8 +1,10 @@
 # GLM decode optimizations - upstream PRs A/B on this PC (2026-12-04)
 
 Branch `glm-decode-opts`: upstream PRs #1147, #1148, #1018, #960 (2 commits), #1016
-cherry-picked onto main (v1.1.94). #1166 (prompt-lookup drafts) was dropped up front: it
-hooks the DFlash decode path only, and this PC drafts with the model's own MTP block.
+cherry-picked onto main (v1.1.94). #1166 (prompt-lookup drafts) was dropped up front here:
+it hooks the DFlash decode path only, and this PC drafts with the model's own MTP block.
+(Update, 2026-12-05: picked after all when DFlash2 itself was retried - see
+`2026-12-05-glm-pool-dflash.md`; it stays off by default.)
 
 Setup: RTX 3090 + RTX 5090 (no NVLink), Ryzen 7 5800X (1 socket), 94 GB RAM with a 62 GB
 pinned expert tier, NVMe. GLM-5.3-Flash Maya-M (110 GB), 300K context, KV streaming on,
