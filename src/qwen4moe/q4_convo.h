@@ -17,7 +17,10 @@
 //   one, the live one is set aside (as bytes: seq_write + rp_write of its points) and the other taken back (seq_read +
 //   rp_read). A live conversation that a prompt would cut by keep_min tokens or more is set aside too (a copy). At
 //   most keep_max are set aside, holding at most keep_bytes, the least recently used given up first. PAUSE keep pins
-//   the live conversation: set aside, it is given up last, until a prompt takes it back.
+//   the live conversation: set aside, it is given up last, until a prompt takes it back. The slots keep the steered
+//   conversations only (a request projecting a refusal direction or a control vector): one that is not steered is
+//   neither set aside nor written at QUIT, and a start whose first request is not steered gives up the ones read
+//   from the file (the file records no setting).
 //   THE FILE. save() writes the live and the kept conversations (the most recently used first, within file_bytes) to
 //   `file` under a temporary name, then renames it; load() reads them back as kept ones. Its layout (STATE.md section
 //   4): a header with the identity `key` (engine version, model file, K/V type, MTP), then one record per

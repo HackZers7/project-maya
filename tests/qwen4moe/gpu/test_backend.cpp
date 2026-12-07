@@ -386,11 +386,14 @@ void run_state(const std::string & name, q4::model & m, q4::backend & cpu, q4::b
 
 // A conversation set aside, written at QUIT and read before the next start (q4_convo: PROTOCOL.md 7.3), on the
 // device: the state and the restore points go through the file, and the next prompt continues it with the reference's
-// token. This is the engine half of serve/test_qwen4moe_contract.py test_32, without the protocol loop.
+// token. This is the engine half of serve/test_qwen4moe_contract.py test_32, without the protocol loop. Both starts
+// steer (the refusal direction's key, as test_32's engines load a direction): the slots keep the steered
+// conversations only.
 void run_kept(const std::string & name, q4::model & m, const q4::gpu_backend_options & go,
               const std::vector<int32_t> & a, const std::vector<int32_t> & other) {
-    const int64_t     V    = m.hp().n_vocab;
-    const char *      tmp  = std::getenv("TMPDIR");
+    constexpr uint32_t steered = 2;  // a request's steering key with the refusal direction's bit (convo::set_steer)
+    const int64_t     V         = m.hp().n_vocab;
+    const char *      tmp       = std::getenv("TMPDIR");
     if (tmp == nullptr || *tmp == '\0') {
         tmp = std::getenv("TEMP");
     }
@@ -413,6 +416,7 @@ void run_kept(const std::string & name, q4::model & m, const q4::gpu_backend_opt
         q4::convo_marks      mk;
         std::vector<int64_t> snaps;
         cv.load();
+        cv.set_steer(steered);
         CHECK(cv.prepare(a, mk, snaps, false) == 0, "%s: a conversation was found before any was written",
               name.c_str());
         q4::append_result ar;
@@ -430,6 +434,7 @@ void run_kept(const std::string & name, q4::model & m, const q4::gpu_backend_opt
     q4::convo_marks      mk;
     std::vector<int64_t> snaps;
     cv.load();
+    cv.set_steer(steered);
     CHECK(cv.kept() == 1, "%s: the file did not hold the conversation set aside", name.c_str());
     const uint64_t kept_b = cv.kept_bytes();
     const int64_t reused = cv.prepare(a, mk, snaps, false);
