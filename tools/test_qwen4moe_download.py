@@ -34,7 +34,8 @@ LICENSE = ROOT / "LICENSE.qwen4"
 DOC = ROOT / "docs" / "qwen4moe" / "QUANTS.md"
 
 REPO = "unsloth/Qwen4-35B-A3B-GGUF"
-REVISION = "85a51187d937d87d799be9a10fa30732ee31432c"
+REVISION = "400b9113d44de8dfb8541a690aebbeaf8f597d3b"
+VISION_REVISION = "85a51187d937d87d799be9a10fa30732ee31432c"   # (the mmproj files were unchanged at 400b9113)
 ISTA_REPO = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
 ISTA_REVISION = "59927ab1c064e8e822557d052bc92023ec7e26c3"
 ISTA_QUANTS = ("GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")
@@ -111,7 +112,7 @@ class Manifest(unittest.TestCase):
         self.assertEqual(self.m["repo"], REPO)
         self.assertEqual(self.m["revision"], REVISION)
         self.assertEqual(self.m["vision"]["repo"], REPO)
-        self.assertEqual(self.m["vision"]["revision"], REVISION)
+        self.assertEqual(self.m["vision"]["revision"], VISION_REVISION)
         self.assertEqual(self.m["name"], STEM)
         self.assertIn("Apache 2.0", self.m["license"])
         self.assertIn(LICENSE.name, self.m["license"])
