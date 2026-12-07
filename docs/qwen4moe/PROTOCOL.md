@@ -88,7 +88,7 @@ checklist `serve/test_qwen4moe_contract.py` follows.
   every N tokens of a long prompt too, default 4096; 0: only the one at its end), all three on the start line
   `maya-qwen4moe: env ...` (9.4); `MAYA_Q4_SNAPSHOT_WRITTEN` (one every N written tokens, default 1024; 0: none; they give up only each other
   and the prompt's other points, never its root, `len - 1` or last-turn point);
-  the kept conversations' (7.3): `MAYA_Q4_SLOT_KEEP` (1: on; default 0), `MAYA_Q4_SLOT_CAP` (kept besides the live
+  the kept conversations' (7.3, the steered ones only): `MAYA_Q4_SLOT_KEEP` (1: on; default 0), `MAYA_Q4_SLOT_CAP` (kept besides the live
   one, 0..64, default 4), `MAYA_Q4_SLOT_MIN` (the shortest kept, tokens, default 1024), `MAYA_Q4_SLOT_MIB` (the RAM
   they hold, default 0: no limit), `MAYA_Q4_SLOT_FILE` (default `<model file>.q4slots`) and `MAYA_Q4_SLOT_FILE_MIB`
   (its cap, default 16384); the watchdog's `MAYA_Q4_WATCHDOG_S` (seconds, default 1800, 0: off; 1.6); the
@@ -737,8 +737,11 @@ and its restore points, STATE.md sections 2 and 3) and given up last, until a pr
 conversation: the pinned one is set aside before the live sequence goes back to the root). This needs a backend that writes its state as bytes
 (`state_io`; the CPU reference does).
 
-With `MAYA_Q4_SLOT_KEEP=1` every conversation is kept that way (the DeepSeek design: docs/SETTINGS.md, "DeepSeek:
-conversations kept"): when a prompt continues a kept conversation further than the live one, the live one is set
+With `MAYA_Q4_SLOT_KEEP=1` every steered conversation is kept that way (the DeepSeek design: docs/SETTINGS.md,
+"DeepSeek: conversations kept"): the slots keep the steered ones only - those of a request projecting a refusal
+direction or a control vector (`ablate=1` / `cvec=1`, 3.2); the file records no setting, so one that is not steered
+is neither set aside nor written at QUIT, and a start whose first request is not steered gives up the ones read from
+the file. When a prompt continues a kept conversation further than the live one, the live one is set
 aside and the other taken back, reading only its new tokens; a live conversation that a prompt would cut by
 `MAYA_Q4_SLOT_MIN` tokens or more is set aside first (an agent's parent stays whole while a worker goes on from the
 shared system prompt's root point). At most `MAYA_Q4_SLOT_CAP` are kept, within `MAYA_Q4_SLOT_MIB`, the least
@@ -1110,9 +1113,11 @@ it as it is. What it checks of the protocol itself is in this list (items 1, 2, 
     stderr, no model needed.
 32. `test_31_cold` [7.2] `cold=1` on a request reads its prompt from 0 (`reused 0`) and writes the warm request's
     tokens; the points it took still serve the next warm request; `MAYA_Q4_NO_REUSE=1` does it for every request of
-    a start (its log line says so) and, with `MAYA_Q4_SLOT_KEEP=1`, a conversation set aside is not taken back -
-    while the same requests with reuse on do take it back; `cold=2` is refused.
-33. `test_32_kept_conversations` [7.3] the kept conversations' file through the real engine: an agent's parent is set
+    a start (its log line says so) and, with `MAYA_Q4_SLOT_KEEP=1` (its engines load a direction: the slots keep the
+    steered conversations only), a conversation set aside is not taken back - while the same requests with reuse on
+    do take it back; `cold=2` is refused.
+33. `test_32_kept_conversations` [7.3] the kept conversations' file through the real engine (both starts load a
+    direction: the slots keep the steered conversations only): an agent's parent is set
     aside when a worker behind the same system prompt takes over, written at QUIT (`slots: wrote N conversations`),
     read before the next READY (`slots: read 2 conversations`), and its next turn reuses its prompt's end with the
     same tokens.

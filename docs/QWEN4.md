@@ -237,7 +237,8 @@ and `/health`.
   that same set, which the engine reports in `INFO eos=`.
 - **The conversation cache**: restore points at the prompt's turn boundaries, so a repeated prompt reuses what the
   engine holds (the `qwen4moe serve:` log line's `reused`), and the kept conversations are written when the engine
-  quits (`MAYA_Q4_SLOT_KEEP=1`).
+  quits (`MAYA_Q4_SLOT_KEEP=1`). The slots keep the steered conversations only - a request projecting a refusal
+  direction (or a control vector): with the ablation off the slots are off too.
 - **Refusal ablation** (`"ablate": true` on a request, or the Models page's switch): the setup downloads the model's
   direction file (`Qwen4-35B-A3B-refusal-direction.gguf`, a few KB, from Maya's repo's `refusal-directions/`;
   `--ablation off` skips it), loaded and off by default, projected on the CPU, CUDA, HIP and SYCL backends

@@ -57,6 +57,9 @@ using q4test::fake_backend;
 
 constexpr uint32_t V    = 96;
 constexpr int32_t  TURN = 7;  // the fake vocabulary's turn token
+// a request's steering key (the ablate bit): the slots keep the steered conversations only (q4_convo.cpp), so the
+// tests that exercise them run steered, as a start with --ablate does
+constexpr uint32_t STEERED = 2;
 
 ids_t cat(ids_t a, const ids_t & b) {
     a.insert(a.end(), b.begin(), b.end());
@@ -94,12 +97,13 @@ struct answer {
     std::vector<float>   first;   // the logits after the prompt
 };
 
-// One request as q4_serve's gen() makes it: prepare, the prompt's append with the planned points, read, then n
-// greedy tokens (each appended but the last, through written()).
+// One request as q4_serve's gen() makes it: set_steer with the request's key, prepare, the prompt's append with the
+// planned points, read, then n greedy tokens (each appended but the last, through written()).
 answer ask(q4::backend & be, q4::convo & cv, const ids_t & ids, int n, const q4::convo_marks & mk = {},
-           int64_t chunk = 0, bool cold = false) {
+           int64_t chunk = 0, bool cold = false, uint32_t steer = STEERED) {
     answer a;
     std::vector<int64_t> at;
+    cv.set_steer(steer);
     a.reused          = cv.prepare(ids, mk, at, cold);
     a.snap_at         = at;
     const int32_t seq = cv.seq();
@@ -364,6 +368,14 @@ void test_kept() {
     answer y = ask(be4, cv4, worker, 3);
     consistent(be4, cv4, worker, y, "no io");
     CHECK(cv4.kept() == 0);
+
+    // no steering (a request projecting nothing): the slots are off - the cut conversation is not set aside
+    fake_backend be5(bo);
+    q4::convo    cv5(be5, keep_opts(), quiet());
+    ask(be5, cv5, parent, 3, {}, 0, false, 0);
+    answer z = ask(be5, cv5, worker, 3, {}, 0, false, 0);
+    consistent(be5, cv5, worker, z, "unsteered");
+    CHECK(cv5.kept() == 0);
 }
 
 // PAUSE keep: the prompt's state survives other conversations until its next turn

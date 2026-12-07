@@ -425,7 +425,8 @@ const char * const USAGE =
     "environment: MAYA_Q4_SNAPSHOTS (restore points kept, default 8), MAYA_Q4_SNAPSHOT_MIB (the MiB they hold\n"
     "together, default one sequence at the full context; 0: none kept), MAYA_Q4_SNAPSHOT_EVERY (also one every N\n"
     "tokens of a long prompt, default 4096; 0: only at the prompt's end), MAYA_Q4_SNAPSHOT_WRITTEN (one every N\n"
-    "written tokens, default 1024; 0: none); kept conversations: MAYA_Q4_SLOT_KEEP (1: on, default 0),\n"
+    "written tokens, default 1024; 0: none); kept conversations, the steered ones only (a request projecting a\n"
+    "refusal direction or a control vector; the file records no setting): MAYA_Q4_SLOT_KEEP (1: on, default 0),\n"
     "MAYA_Q4_SLOT_CAP (kept besides the live one, default 4), MAYA_Q4_SLOT_MIN (the shortest kept, tokens, default\n"
     "1024), MAYA_Q4_SLOT_MIB (their RAM, default 0: no limit), MAYA_Q4_SLOT_FILE (written at QUIT, read at the start;\n"
     "default <model>.q4slots), MAYA_Q4_SLOT_FILE_MIB (its cap, default 16384); MAYA_Q4_WATCHDOG_S (a request that\n"
@@ -1839,6 +1840,10 @@ int run(int argc, char ** argv) {
                  "MAYA_Q4_SLOT_FILE_MIB=%lld (kept conversations: at most %d besides the live one, from %lld tokens; "
                  "written at QUIT to ", keep_cap, (long long) keep_min, (long long) keep_mib, (long long) file_mib,
                  keep_cap, (long long) keep_min) + keep_file + ")");
+        if (!cvec_loaded && !ablate_loaded) {
+            say("maya-qwen4moe: WARNING - MAYA_Q4_SLOT_KEEP=1 but neither a refusal direction nor a control vector "
+                "is loaded: the kept conversations stay off (only the steered ones are kept)");
+        }
     } else {
         say("maya-qwen4moe: env MAYA_Q4_SLOT_KEEP=0 (no kept conversations but a PAUSE keep's; 1 keeps them, also "
             "across starts)");
