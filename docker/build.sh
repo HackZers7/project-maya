@@ -28,8 +28,9 @@
 #   - the image carries the local source: the ablation kernels (src/core/glm_ablate.cuh) and the deferred start
 #     (MAYA_START_UNLOADED in serve/server.py) - an image of a tree without the local commits never ships;
 #   - .maya-image-ref is there and names the commit;
-#   - the engines were built: build/maya and build/maya-hy4, and the vision encoder build-vision/bin/maya-vision;
-#   - every library of maya and maya-hy4 resolves, except the host driver's (libcuda, libnvidia-*);
+#   - the engines were built: build/maya, build/maya-hy4 and build/maya-qwen4moe, and the vision encoder
+#     build-vision/bin/maya-vision;
+#   - every library of maya, maya-hy4 and maya-qwen4moe resolves, except the host driver's (libcuda, libnvidia-*);
 #   - serve/server.py and the three pack builders start (--help);
 #   - the expert profiles and MiniMax's chat template are there;
 #   - gguf-py imports the way the tools find it, and tools/iq_pack.py indexes data/glm5-synth.gguf;
@@ -96,14 +97,14 @@ check_image() {
   "${run[@]}" grep "$ref" -q MAYA_START_UNLOADED /opt/project-maya/serve/server.py || die "$ref's serve/server.py has no MAYA_START_UNLOADED"
   say "check: the local commits are in the tree (the ablation kernels, the deferred start)"
 
-  for e in maya maya-hy4; do
+  for e in maya maya-hy4 maya-qwen4moe; do
     "${run[@]}" test "$ref" -x "/opt/project-maya/build/$e" || die "$ref has no /opt/project-maya/build/$e"
     missing="$("${run[@]}" ldd "$ref" "/opt/project-maya/build/$e" | grep 'not found' | grep -v -E 'libcuda\.so|libnvidia' || true)"
     [[ -z "$missing" ]] || die "libraries of build/$e missing from the image:
 $missing"
   done
   "${run[@]}" test "$ref" -x /opt/project-maya/build-vision/bin/maya-vision || die "$ref has no build-vision/bin/maya-vision"
-  say "check: the engines (maya, maya-hy4) and the vision encoder are built; every library resolves except the host driver's"
+  say "check: the engines (maya, maya-hy4, maya-qwen4moe) and the vision encoder are built; every library resolves except the host driver's"
 
   for e in serve/server.py tools/iq_pack.py tools/ds4/pack_gguf.py tools/mm3/pack_gguf.py; do
     out="$("${run[@]}" /opt/project-maya/.venv/bin/python "$ref" "/opt/project-maya/$e" --help 2>&1)" || die "$e --help failed:
