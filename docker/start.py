@@ -103,6 +103,11 @@ DEFAULTS = {
     "MAYA_QWEN4_KV_RESIDENT": "32768",     # the VRAM KV window, in context positions ("auto"/0/empty: the
                                            # engine's own sizing)
     "MAYA_QWEN4_CPU_THREADS": "",          # the CPU lane's worker threads ("" : the engine's calibrated pick)
+    "MAYA_QWEN4_PREFILL": "",              # the prompt chunk (--prefill, accepted under GLM's spelling by the
+                                           # engine): a number pins it; "" / "auto" leaves the flag out, so the
+                                           # engine uses its calibrated pick (its calibration store, else the
+                                           # backend's default). GLM's 16384 was measured for GLM on this split,
+                                           # not for Qwen4 - a number here is an A/B experiment, not a copy
     "MAYA_QWEN4_ABLATE": "off",            # "on": the refusal direction the setup downloaded projects out of
                                            # the streams for every request (per-request ablate: true/false
                                            # still overrides); "off": the stock model
@@ -340,6 +345,14 @@ def manage_qwen4(cfg: str) -> None:
         args = set_flag(args, "--cpu-threads", int(env["MAYA_QWEN4_CPU_THREADS"]))
     else:
         args = set_flag(args, "--cpu-threads")
+    # the prompt chunk, like GLM's --prefill (the engine accepts that spelling as its own --prefill-chunk's
+    # alias): a number pins it, "" / "auto" leaves the flag out so the engine's calibrated pick is used -
+    # pinning "auto" would instead force the engine's hardcoded 512 over the calibration
+    chunk = env["MAYA_QWEN4_PREFILL"].strip()
+    if chunk and chunk.lower() not in ("auto", "0", "off"):
+        args = set_flag(args, "--prefill", int(chunk))
+    else:
+        args = set_flag(args, "--prefill")
     # pictures: the engine reads the vision tower on the CPU (--mmproj), the shared MAYA_VISION
     # switch turns it on and off like GLM's and Hy4's
     mmproj = os.path.join(q4_root, "mmproj-F16.gguf")
