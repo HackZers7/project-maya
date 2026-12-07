@@ -352,9 +352,10 @@ def manage_qwen4(cfg: str) -> None:
                 "\n[entrypoint]       - the model reads text only")
     else:
         args = set_flag(args, "--mmproj")
-    # the refusal direction, pinned like GLM's MAYA_ABLATE: "on" projects it out for every request
-    # (--ablate-default on; a request's ablate: true/false still overrides), "off" runs the stock
-    # model. A missing file ends the start here: the engine would only log a warning and run stock.
+    # the refusal direction, pinned like GLM's MAYA_ABLATE: "on" makes it the page default, so
+    # every request that leaves `ablate` out projects it (the server sends the engine ablate=1;
+    # a request's ablate: false sends nothing and the engine's --ablate-default off keeps the
+    # stock answer - the server never sends ablate=0, so the engine default stays off)
     for k in ("--ablate", "--ablate-default"):
         args = set_flag(args, k)
     c.pop("ablate", None)
@@ -368,8 +369,8 @@ def manage_qwen4(cfg: str) -> None:
                      "direction into the model tree, or set MAYA_QWEN4_ABLATE=off; the engine would "
                      "run the stock model silently")
         args = set_flag(args, "--ablate", vec)
-        args = set_flag(args, "--ablate-default", "on")
-        c["ablate"] = {"file": vec, "model": "Qwen4-35B-A3B", "default": "on"}
+        args = set_flag(args, "--ablate-default", "off")
+        c["ablate"] = {"file": vec, "model": "Qwen4-35B-A3B", "default": True}
         say(f"[entrypoint] Qwen4 ablation on: {vec}")
     c["args"] = args
     with open(cfg, "w") as f:
