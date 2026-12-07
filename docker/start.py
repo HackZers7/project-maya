@@ -68,9 +68,6 @@ DEFAULTS = {
     "MAYA_PARALLEL": "1",                  # how many requests decode at once (1-8): a maya.py switch
     "MAYA_ABLATE": "off",                  # "on": the abliterated model (the vector is <GGUF tree>/vector/<file>);
                                            # "off": the stock model; anything else: a vector file's path to use
-    "MAYA_HY4_ABLATE": "off",              # Hy4-Flash: "on": the refusal directions projected out of the streams
-                                           # (the vector is the model folder's Hy4-flash-refusal-directions.bin);
-                                           # "off": the stock model; anything else: a vector file's path to use
     "MAYA_IDLE_UNLOAD_S": "900",           # the model unloads itself after this many seconds without a request
     "MAYA_MANAGE_ALLOW": "127.0.0.1",        # extra client IPs that may pull, delete and switch models without
                                             # an API key, comma-separated. Loopback is already "this PC" for
@@ -215,12 +212,7 @@ def manage_hy4(cfg: str) -> None:
     # the shared MAYA_PREFILL while it is unset; auto: the engine's plan picks it, 4096 a
     # step here; a number sets it, and the chunk's staged rows sit in RAM in proportion to
     # it). idle_unload_s is the inactivity timeout after
-    # which the model unloads itself (MAYA_IDLE_UNLOAD_S). MAYA_HY4_ABLATE pins the
-    # refusal-direction vector in the env section the way GLM's MAYA_ABLATE does: the engine
-    # reads HY4_ABLATE (the file; its header must match the model's geometry - a wrong one
-    # ends the load) at every start, so it can be turned on or off without re-running a
-    # setup. A missing file ends the start here: the model would answer as the stock one
-    # until the vector is in place. The RAM tier stays GLM-only: maya-hy4's experts come
+    # which the model unloads itself (MAYA_IDLE_UNLOAD_S). The RAM tier stays GLM-only: maya-hy4's experts come
     # from the model file's page cache, which the container's memory limit bounds by
     # itself. The conversation slots (v1.1.85's MAYA_HY4_SLOT_*) are pinned like the GLM
     # ones: a conversation set aside when another model takes its place comes back from
@@ -241,18 +233,6 @@ def manage_hy4(cfg: str) -> None:
         c["env"]["MAYA_HY4_SLOT_DIR"] = env["MAYA_HY4_SLOT_DIR"]
     else:
         c["env"].pop("MAYA_HY4_SLOT_DIR", None)
-    for k in ("HY4_ABLATE", "HY4_ABLATE_SCALE"):
-        c["env"].pop(k, None)
-    a = env["MAYA_HY4_ABLATE"].strip()
-    if a and a.lower() not in ("off", "no", "0", "false"):
-        vec = a
-        if a.lower() in ("on", "yes", "1", "true"):
-            vec = os.path.join(hy4_dir, "Hy4-flash-refusal-directions.bin")
-        if not os.path.isfile(vec):
-            sys.exit(f"entrypoint: MAYA_HY4_ABLATE={a}: {vec} is not there - put the vector in the models mount "
-                     "or set MAYA_HY4_ABLATE=off")
-        c["env"]["HY4_ABLATE"] = vec
-        say(f"[entrypoint] Hy4 ablation on: {vec}")
     args = c.get("args") or []
     args = set_flag(args, "--max-context", int(env["MAYA_CONTEXT"]))
     args = kv_flags(args, "HY4")

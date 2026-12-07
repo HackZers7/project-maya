@@ -2434,6 +2434,20 @@
     "serve/test_qwen4moe_models.py"
    ],
    "note": "the GGUF read in place (pack_of), the trained context from its header with CONTEXT_TESTED and the contexts offered, the settings shown and applied as the engine's own flags, the choices, the description, what it runs from and what deleting it deletes, the drafting the config allows, and its catalog rows"
+  },
+  {
+   "id": "local-server-features",
+   "feature": "This deployment's own server features the other engines share through the server, no engine parity item of maya-qwen4moe: the manage gate's extra client IPs (MAYA_MANAGE_ALLOW), the deferred start (MAYA_START_UNLOADED), the GLM ablation vector (the masked vendor prefix's _GLM_ABLATE settings), the per-request load-options (the vision and HY4_PP rows) and the family branches the local server code adds to Service.remodel, Service._load_options_check and maya_parts.make_vision",
+   "covers": [
+    "setting:MAYA_MANAGE_ALLOW",
+    "setting:MAYA_START_UNLOADED",
+    "setting:*_GLM_ABLATE",
+    "setting:vision",
+    "branch:serve/server.py:Service.remodel",
+    "branch:serve/server.py:Service._load_options_check",
+    "branch:serve/server.py:maya_parts.make_vision"
+   ],
+   "status": "n/a: the local deployment's server features - the whole server shares them, nothing of the maya-qwen4moe engine itself"
   }
  ]
 }

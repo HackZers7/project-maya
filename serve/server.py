@@ -3475,7 +3475,7 @@ class Service:
         # Qwen4: the engine's own end set (INFO eos) is eos_ids and joins the stop ids; its turns: the restore points
         self.q4_turns = qwen4moe_chat.Turns(tokenizer) if getattr(template, "qwen4", False) else None
         if self.q4_turns is not None:
-            self.stop_ids, self.eos_ids = qwen4moe_chat.stop_sets(tokenizer, getattr(engine, "info", None),
+            self.stop_ids, self.eos_ids = qwen4moe_chat.stop_sets(tokenizer, getattr(self.engine, "info", None),
                                                                   self.stop_ids)
         # (Qwen4: <tool_call> ends the reasoning too, and the thinking budget with it)
         self.q4_call_id = qwen4moe_chat.call_open_id(tokenizer) if self.q4_turns is not None else None

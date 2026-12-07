@@ -18,10 +18,10 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 | GEN keys | 24 | 30 | 18 | 14 | 16 | 18 | 42 |
 
 - The flag counts are the plan's: every engine's and the 264 distinct ones.
-- docs/SETTINGS.md: 722 rows of its setting tables name a setting (ds4 207, hy4 116, ik2 79, maya 229, mm3 44, shared 47); 1 more names none and is not an item (`Models page: Refusal ablation`). 615 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (615).
-- Branches on a family, an engine_kind or an engine's program name: maya.py 139, serve/server.py 18, serve/models.py 52.
+- docs/SETTINGS.md: 728 rows of its setting tables name a setting (ds4 207, hy4 118, ik2 79, maya 229, mm3 44, shared 51); 1 more names none and is not an item (`Models page: Refusal ablation`). 620 of the rows name an environment variable, 94 a flag (both: 3), 17 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (620).
+- Branches on a family, an engine_kind or an engine's program name: maya.py 139, serve/server.py 19, serve/models.py 52.
 
-Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
+Rows: 116 (done 32, partial 23, planned 35, open 2, n/a 24).
 
 ## 2. The rows
 
@@ -84,6 +84,7 @@ Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
 | `launcher-setup` | maya.py's setup per family: the family chosen, its title, set_up_<family>, the Intel gates in the setup, the model option | maya, ds4, mm3, hy4, ik2, ling | done | `code:maya.py:set_up_qwen4moe`, `file:tools/qwen4moe_setup.py` | `tools/test_setup_qwen4moe.py`, `tools/test_maya_models.py` | n/a (server side) | n/a (server side) | n/a (server side) | Linux: in CI (python job); Windows: not run for Qwen4 yet | Sun (CPU, x86-64) and CI (ubuntu-latest) |
 | `layer-split` | Layer split across GPUs (--layer-split auto\|<first layers>), a split search, P2P token states; the server adds --layer-split for every family but ik2 and ling | maya, ds4, mm3, hy4, ik2, ling | planned: GPU backend (G12), 3A (Multi-GPU: layer split, the split search, P2P token states); --layer-split is accepted (the server may add it) and unused on the CPU backend | `--layer-split` | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
 | `ling-ab` | ling's start switches (--no-cache-warm) | ling | n/a: one engine's start-up switch (a cache warm-up of its own kernels) | - | - | - | - | - | - | - |
+| `local-server-features` | This deployment's own server features the other engines share through the server, no engine parity item of maya-qwen4moe: the manage gate's extra client IPs (MAYA_MANAGE_ALLOW), the deferred start (MAYA_START_UNLOADED), the GLM ablation vector (the masked vendor prefix's _GLM_ABLATE settings), the per-request load-options (the vision and HY4_PP rows) and the family branches the local server code adds to Service.remodel, Service._load_options_check and maya_parts.make_vision | ds4, ik2, ling | n/a: the local deployment's server features - the whole server shares them, nothing of the maya-qwen4moe engine itself | - | - | - | - | - | - | - |
 | `logit-bias` | logit_bias per request (also how the server's ignore_eos works); INFO logit_bias | maya, ds4 | done | `gen:logit_bias`, `key:logit_bias` | `tests/qwen4moe/test_sampler.cpp`, `tests/qwen4moe/test_serve.cpp`, `serve/test_qwen4moe_contract.py` | CPU sampler; the GPU sampler: 4.5 | CPU sampler; the GPU sampler: 4.5 | CPU sampler; the GPU sampler: 4.5 / 4.7 | Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9) |
 | `logprobs` | Log-probabilities: LP lines with up to N alternatives (GEN logprobs; INFO logprobs) | ds4 | done | `gen:logprobs`, `key:logprobs` | `tests/qwen4moe/test_sampler.cpp`, `tests/qwen4moe/test_serve.cpp` | CPU sampler; the GPU sampler: 4.5 | CPU sampler; the GPU sampler: 4.5 | CPU sampler; the GPU sampler: 4.5 / 4.7 | Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9) |
 | `lookup-drafting` | Prompt-lookup / suffix n-gram drafting (--suffix-draft, ling --lookup / --lookahead); INFO lookup | maya, ds4, mm3, ik2, ling | partial: prompt-lookup drafting (--drafting lookup or mtp+lookup; GEN suffix_draft, lookup_trust; INFO lookup; DP lk_*) on the CPU reference, the same greedy tokens as without drafts (test_draft.cpp); the GPU backends: 3A in 4.1-4.7 | `key:lookup`, `gen:suffix_draft`, `gen:lookup_trust` | `tests/qwen4moe/test_draft.cpp` | CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6) | CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6) | CPU reference only: the SYCL backend drafts nothing yet (backend::draft, 4.7) | Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9) |
@@ -418,7 +419,7 @@ A helper GPU for the experts VRAM leaves over (ds4 MAYA_DS4_HELPER*, GLM's exper
 
 maya-hy4's own switches
 
-- docs/SETTINGS.md: 56 rows: `HY4_ATTN_TC, HY4_ATTN_FLASH, HY4_SOFTMAX_WARP, HY4_ATTN_PAD8`, `HY4_ATTN_WMMA, HY4_IX_WMMA`, `HY4_CREW_SPIN_MS`, `HY4_DENSE_MAX`, `HY4_DUMP`, `HY4_EV_POLL_US`, `HY4_FAT_ROWS`, `HY4_GEMV_OLD, HY4_GROUP_SERIAL, HY4_TOP1_ONE, HY4_HC_ONE, HY4_ROUTER_WARP, HY4_TP_SUM_EACH, HY4_TP_HAND0, HY4_TP_HAND_INLINE, HY4_MTP_EAGER, HY4_EG_SERIAL, HY4_ATTN_OLD, HY4_HC_ROWS`, `HY4_INJECT, HY4_INJECT_FROM, HY4_SAVE`, `HY4_IX_FORK, HY4_ATTN_FORK`, `HY4_IX_GEMM, HY4_IX_GEMM_FROM`, `HY4_IX_SPLIT, HY4_IX_SPLIT_FROM`, `HY4_LAST_ALONE`, `HY4_LAT16`, `HY4_LOGIT_HASH`, `HY4_LT`, `HY4_LT_STORE`, `HY4_MEASURE, HY4_MEASURE_IDS, HY4_MEASURE_S`, `HY4_NARROW`, `HY4_NO_WARMUP`, `HY4_PF_ATTN_EARLY, HY4_PF_SMALL`, `HY4_PF_BLOCKS`, `HY4_PP`, `HY4_PP_KEEP_MB`, `HY4_PREFETCH`, `HY4_PROF`, `HY4_PSTREAM`, `HY4_PULL_BLOCKS, HY4_PUB_BLOCKS`, `HY4_Q4X`, `HY4_Q4X_GB`, `HY4_Q8_FUSE, HY4_FFN_FORK, HY4_EG_EARLY, HY4_GEMV56, HY4_GEMV_AHEAD, HY4_GROUP_PAR2, HY4_RMS_AHEAD, MAYA_IQ_MV56, MAYA_IQ_NE56, MAYA_IQ_DN_RW4, MAYA_IQ_Q8_WIDE`, `HY4_ROUTE`, `HY4_ROUTER_SORT`, `HY4_ROW_TOP_HOST`, `HY4_SPARSE, HY4_SPARSE_SUB, HY4_SPARSE_FRAC`, `HY4_STREAM_PIPE`, `HY4_SUM_PER`, `HY4_TP_CHECK`, `HY4_TP_DOWN`, `HY4_TP_EV, HY4_TP_EV_M`, `HY4_TP_EXPERTS`, `HY4_TP_F32`, `HY4_TP_HEAD`, `HY4_TP_HEAD_UNITS`, `HY4_TP_HELPER`, `HY4_TP_LANE`, `HY4_TP_LATENT_SUM`, `HY4_TP_MIXED`, `HY4_TP_NO_STAGGER, HY4_TP_ONE_BLOCK, HY4_TP_PULL_MAIN`, `HY4_TP_PROF`, `HY4_TP_SKIP_SUM, HY4_TP_SKIP_COPY`, `HY4_TP_SUM_STREAM`, `MAYA_IQ_MV8`, `MAYA_IQ_MV_REG`, `MAYA_IQ_MV_REG_MIN, MAYA_IQ_MV_REG_THREADS`, `MAYA_IQ_MV_RW`
+- docs/SETTINGS.md: 58 rows: `HY4_ATTN_TC, HY4_ATTN_FLASH, HY4_SOFTMAX_WARP, HY4_ATTN_PAD8`, `HY4_ATTN_WMMA, HY4_IX_WMMA`, `HY4_CREW_SPIN_MS`, `HY4_DENSE_MAX`, `HY4_DUMP`, `HY4_EV_POLL_US`, `HY4_FAT_ROWS`, `HY4_GEMV_OLD, HY4_GROUP_SERIAL, HY4_TOP1_ONE, HY4_HC_ONE, HY4_ROUTER_WARP, HY4_TP_SUM_EACH, HY4_TP_HAND0, HY4_TP_HAND_INLINE, HY4_MTP_EAGER, HY4_EG_SERIAL, HY4_ATTN_OLD, HY4_HC_ROWS`, `HY4_INJECT, HY4_INJECT_FROM, HY4_SAVE`, `HY4_IX_FORK, HY4_ATTN_FORK`, `HY4_IX_GEMM, HY4_IX_GEMM_FROM`, `HY4_IX_SPLIT, HY4_IX_SPLIT_FROM`, `HY4_LAST_ALONE`, `HY4_LAT16`, `HY4_LOGIT_HASH`, `HY4_LT`, `HY4_LT_STORE`, `HY4_MEASURE, HY4_MEASURE_IDS, HY4_MEASURE_S`, `HY4_NARROW`, `HY4_NO_WARMUP`, `HY4_PF_ATTN_EARLY, HY4_PF_SMALL`, `HY4_PF_BLOCKS`, `HY4_PP`, `HY4_PP`, `HY4_PP_KEEP_MB`, `HY4_PREFETCH`, `HY4_PROF`, `HY4_PSTREAM`, `HY4_PULL_BLOCKS, HY4_PUB_BLOCKS`, `HY4_Q4X`, `HY4_Q4X_GB`, `HY4_Q8_FUSE, HY4_FFN_FORK, HY4_EG_EARLY, HY4_GEMV56, HY4_GEMV_AHEAD, HY4_GROUP_PAR2, HY4_RMS_AHEAD, MAYA_IQ_MV56, MAYA_IQ_NE56, MAYA_IQ_DN_RW4, MAYA_IQ_Q8_WIDE`, `HY4_ROUTE`, `HY4_ROUTER_SORT`, `HY4_ROW_TOP_HOST`, `HY4_SPARSE, HY4_SPARSE_SUB, HY4_SPARSE_FRAC`, `HY4_STREAM_PIPE`, `HY4_SUM_PER`, `HY4_TP_CHECK`, `HY4_TP_DOWN`, `HY4_TP_EV, HY4_TP_EV_M`, `HY4_TP_EXPERTS`, `HY4_TP_F32`, `HY4_TP_HEAD`, `HY4_TP_HEAD_UNITS`, `HY4_TP_HELPER`, `HY4_TP_LANE`, `HY4_TP_LATENT_SUM`, `HY4_TP_MIXED`, `HY4_TP_NO_STAGGER, HY4_TP_ONE_BLOCK, HY4_TP_PULL_MAIN`, `HY4_TP_PROF`, `HY4_TP_SKIP_SUM, HY4_TP_SKIP_COPY`, `HY4_TP_SUM_STREAM`, `HY4_VISION`, `MAYA_IQ_MV8`, `MAYA_IQ_MV_REG`, `MAYA_IQ_MV_REG_MIN, MAYA_IQ_MV_REG_THREADS`, `MAYA_IQ_MV_RW`
 
 ### identity
 
@@ -532,13 +533,20 @@ Layer split across GPUs (--layer-split auto\|<first layers>), a split search, P2
 
 - Flags: `--layer-split` (maya, ds4, mm3, hy4, ling), `--split-device` (maya)
 - docs/SETTINGS.md: 6 rows: `--layer-split`, `MAYA_GLM_P2P`, `MAYA_GLM_PARALLEL_LOAD`, `MAYA_GLM_SPLIT`, `MAYA_GLM_SPLIT_CARDS`, `MAYA_LINK_PICK`
-- Branches: 6 in `serve/server.py:engine_args`, `serve/server.py:main`
+- Branches: 2 in `serve/server.py:engine_args`, `serve/server.py:main`
 
 ### ling-ab
 
 ling's start switches (--no-cache-warm)
 
 - Flags: `--no-cache-warm` (ling)
+
+### local-server-features
+
+This deployment's own server features the other engines share through the server, no engine parity item of maya-qwen4moe: the manage gate's extra client IPs (MAYA_MANAGE_ALLOW), the deferred start (MAYA_START_UNLOADED), the GLM ablation vector (the masked vendor prefix's _GLM_ABLATE settings), the per-request load-options (the vision and HY4_PP rows) and the family branches the local server code adds to Service.remodel, Service._load_options_check and maya_parts.make_vision
+
+- docs/SETTINGS.md: 4 rows: `MAYA_MANAGE_ALLOW`, `MAYA_START_UNLOADED`, `<masked>_GLM_ABLATE`, `vision`
+- Branches: 5 in `serve/server.py:Service._load_options_check`, `serve/server.py:Service.remodel`, `serve/server.py:maya_parts.make_vision`
 
 ### logit-bias
 
@@ -1577,6 +1585,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_GLM_WIN_PROV` | maya | maya-internals |
 | `MAYA_GLM_HEAD_SPLIT, MAYA_GLM_HEAD_SPLIT_CHECK` | maya | maya-internals |
 | `MAYA_GLM_DUMP_LOGITS` | maya | dump-logits |
+| `<masked>_GLM_ABLATE` | shared | local-server-features |
 | `MAYA_GLM_DFLASH_HEAD_SPLIT` | maya | other-drafters |
 | `MAYA_GLM_DFLASH_AHEAD` | maya | other-drafters |
 | `MAYA_GLM_DFLASH_INJ_OVERLAP` | maya | other-drafters |
@@ -1631,7 +1640,9 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_LOOP_GUARD_COLLAPSE_MAX` | shared | server-apis |
 | `MAYA_PAR_MAX` | shared | parallel |
 | `MAYA_MODEL_MANAGEMENT` | shared | server-own |
+| `MAYA_MANAGE_ALLOW` | shared | local-server-features |
 | `MAYA_WEB_UI` | shared | server-own |
+| `MAYA_START_UNLOADED` | shared | local-server-features |
 | `MAYA_VIDEO_MAX_FRAMES` | shared | vision |
 | `--expert-profile` | shared | expert-profile |
 | `--expert-profile-save` | shared | expert-profile |
@@ -1889,6 +1900,13 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | --- | --- | --- |
 | `ablate` | shared | ablation |
 | `--ablate-default` | shared | ablation |
+
+#### Model load options per request (`load-options`)
+
+| Setting | Engine | Row |
+| --- | --- | --- |
+| `vision` | shared | local-server-features |
+| `HY4_PP` | hy4 | hy4-internals |
 
 #### DeepSeek: tensor parallel 2 on Maya's own quants
 
@@ -2189,6 +2207,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `HY4_Q4X_GB` | hy4 | hy4-internals |
 | `HY4_LANE_NT` | hy4 | cpu-lane |
 | `HY4_RAM_HEADROOM_GB` | hy4 | expert-ram-tier |
+| `HY4_VISION` | hy4 | hy4-internals |
 | `HY4_VISION_F32` | hy4 | vision |
 | `HY4_TP_HELPER` | hy4 | hy4-internals |
 | `HY4_TP_EXPERTS` | hy4 | hy4-internals |
@@ -2548,14 +2567,15 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `serve/server.py` | `child_env` | `models.family(cfg) == "ik2" and "--drafting" in (cfg.get("args") or []) [family]` | ik2 | server-family |
 | `serve/server.py` | `child_env` | `models.family(cfg) == "qwen4moe" and "MAYA_Q4_DRAFT_IDS" not in env [family]` | qwen4moe | server-family |
 | `serve/server.py` | `speculation_modes` | `info.get("engine_kind") == "ling" and "spec" in info [engine_kind]` | ling | drafting-mode |
+| `serve/server.py` | `Service.remodel` | `models.family(cfg) == "ling" [family]` | ling | local-server-features |
+| `serve/server.py` | `Service.remodel` | `models.family(cfg) == "ling" and target_p.is_file() [family]` | ling | local-server-features |
+| `serve/server.py` | `Service.remodel` | `models.family(cfg) == "deepseek" [family]` | ds4 | local-server-features |
 | `serve/server.py` | `Service._save_context` | `"--ctx" in args[:-1] and models.family(cfg) == "ling" [family]` | ling | server-family |
+| `serve/server.py` | `Service._load_options_check` | `models.family(cfg) == load_options.HY4_FAMILY [family]` | - | local-server-features |
 | `serve/server.py` | `Service._qwen4moe_guard` | `info.get("engine_kind") == "qwen4moe" [engine_kind]` | qwen4moe | server-apis |
 | `serve/server.py` | `ds4_one_gpu_switch_note` | `models.family(cfg) != "deepseek" or cfg.get("backend") != "hip" or len(gpu_list(cfg)) > 1 [family]` | ds4 | mixed-vendors |
+| `serve/server.py` | `maya_parts.make_vision` | `models.family(cfg) == "ik2" [family]` | ik2 | local-server-features |
 | `serve/server.py` | `main` | `len(gpu_list(cfg)) > 1 and models.family(cfg) not in ("ik2", "qwen4moe") [family]` | ik2, qwen4moe | layer-split |
-| `serve/server.py` | `main` | `models.family(cfg) == "ik2" [family]` | ik2 | layer-split |
-| `serve/server.py` | `main` | `models.family(cfg) == "ling" [family]` | ling | layer-split |
-| `serve/server.py` | `main` | `models.family(cfg) == "ling" and target_p.is_file() [family]` | ling | layer-split |
-| `serve/server.py` | `main` | `models.family(cfg) == "deepseek" [family]` | ds4 | layer-split |
 | `serve/models.py` | `pack_of` | `family(cfg) in ("ling", "qwen4moe") [family]` | ling, qwen4moe | models-family |
 | `serve/models.py` | `pack_of` | `not p and family(cfg) in ("ik2", "ling", "qwen4moe") and own_gguf and cfg.get("tokenizer") [family]` | ik2, ling, qwen4moe | models-family |
 | `serve/models.py` | `trained_context_of` | `family(cfg) in ("ling", "qwen4moe") and any(f in args[:-1] for f in ("--gguf", "--model", "-m")) [family]` | ling, qwen4moe | models-family |
