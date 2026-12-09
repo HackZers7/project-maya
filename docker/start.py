@@ -111,6 +111,9 @@ DEFAULTS = {
     "MAYA_QWEN4_ABLATE": "off",            # "on": the refusal direction the setup downloaded projects out of
                                            # the streams for every request (per-request ablate: true/false
                                            # still overrides); "off": the stock model
+    "MAYA_QWEN4_VISION": "F16",            # the vision projector's file, mmproj-<TYPE>.gguf at the model tree's
+                                           # root: "F16" (the setup's default), "F32" (twice the RAM, ~1.8 GB, the
+                                           # sharper one) or "BF16"; MAYA_VISION=no still reads text only
     "MAYA_MODEL": "glm-5.3-flash",         # the default model: "glm-5.3-flash", "hy4-flash" or "qwen4-35b-a3b"
 }
 env = {k: os.environ.setdefault(k, v) for k, v in DEFAULTS.items()}
@@ -354,8 +357,14 @@ def manage_qwen4(cfg: str) -> None:
     else:
         args = set_flag(args, "--prefill")
     # pictures: the engine reads the vision tower on the CPU (--mmproj), the shared MAYA_VISION
-    # switch turns it on and off like GLM's and Hy4's
-    mmproj = os.path.join(q4_root, "mmproj-F16.gguf")
+    # switch turns it on and off like GLM's and Hy4's; MAYA_QWEN4_VISION picks the projector
+    # file's type at the model tree's root (mmproj-F16.gguf the default)
+    v = env["MAYA_QWEN4_VISION"].strip().upper()
+    if v not in ("F16", "BF16", "F32"):
+        if v:
+            say(f"[entrypoint] note: MAYA_QWEN4_VISION={env['MAYA_QWEN4_VISION']!r} is not F16/BF16/F32 - F16 used")
+        v = "F16"
+    mmproj = os.path.join(q4_root, f"mmproj-{v}.gguf")
     if env["MAYA_VISION"] == "yes":
         if os.path.isfile(mmproj):
             args = set_flag(args, "--mmproj", mmproj)
