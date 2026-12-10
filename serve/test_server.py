@@ -813,6 +813,24 @@ class RequestChecks(unittest.TestCase):
             self.assertEqual(StrataEngine.sampling_keys(s), StrataEngine.sampling_keys(
                 {k: v for k, v in s.items() if k != "ablate"}))
 
+    def test_lora(self):
+        """`lora` (Qwen4's output-head adapter, one name on every API): true / false; true needs an engine that loaded
+        an adapter (INFO lora=1); the GEN key goes only when on, so a line without it is the line as before."""
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.check_request({"lora": False})         # off: fine anywhere
+        with self.assertRaises(ValueError):
+            svc.check_request({"lora": True})      # no adapter loaded: refused, not ignored
+        with self.assertRaises(ValueError):
+            svc.check_request({"lora": "yes"})
+        svc.engine.info = {**svc.engine.info, "lora": 1}
+        svc.check_request({"lora": True})
+        self.assertIn("lora=1", StrataEngine.sampling_keys({"temperature": 0, "lora": True}).split())
+        self.assertIn("lora=1", StrataEngine.sampling_keys({"temperature": 0.7, "lora": True}).split())
+        for s in ({"temperature": 0}, {"temperature": 0, "lora": False}, {"temperature": 0.7, "lora": False}):
+            self.assertEqual(StrataEngine.sampling_keys(s), StrataEngine.sampling_keys(
+                {k: v for k, v in s.items() if k != "lora"}))
+
     def test_ignore_eos(self):
         """ignore_eos bans every token that ends an answer through the logit bias (a client's other biases kept), needs
         max_tokens and an engine that applies biases, and takes only true or false."""

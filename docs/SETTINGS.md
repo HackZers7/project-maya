@@ -1734,7 +1734,7 @@ carries `lora=1` on its engine line; one with it off carries nothing, so its lin
 model's. No setup downloads an adapter: the file is placed in the models folder by hand - the container's
 `MAYA_QWEN4_LORA=on` expects it at `<models>/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA/
 qwen4-35b-a3b-multilingual-fix.gguf` and checks its sha256 against the pin in `docker/start.py`, exiting with a clear
-message when the file is missing or another version (any other value of the knob names a file path directly). The
+message when the file is missing or another version. The knob is strictly `off` or `on` - it names no path. The
 Models page shows no switch without a file on disk.
 
 | Setting | Default | |

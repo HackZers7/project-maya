@@ -117,7 +117,8 @@ DEFAULTS = {
                                            # qwen4-35b-a3b-multilingual-fix.gguf runs on the output head for every
                                            # request (per-request lora: true/false still overrides); "off": the
                                            # stock model. No setup downloads it - the file is placed by hand, and
-                                           # its sha256 must match the pin below
+                                           # its sha256 must match the pin below. on or off only: the knob names
+                                           # no path
     "MAYA_QWEN4_VISION": "F16",            # the vision projector's file, mmproj-<TYPE>.gguf at the model tree's
                                            # root: "F16" (the setup's default), "F32" (twice the RAM, ~1.8 GB, the
                                            # sharper one) or "BF16"; MAYA_VISION=no still reads text only
@@ -433,26 +434,24 @@ def manage_qwen4(cfg: str) -> None:
         args = set_flag(args, k)
     c.pop("lora", None)
     l = env["MAYA_QWEN4_LORA"].strip()
-    if l and l.lower() not in ("off", "no", "0", "false"):
-        ada = l
-        if l.lower() in ("on", "yes", "1", "true"):
-            ada = os.path.join(os.path.dirname(os.path.dirname(q4_root)), "LPFchan",
-                               "Qwen4-35B-A3B-Multilingual-Fix-LoRA", "qwen4-35b-a3b-multilingual-fix.gguf")
-            if not os.path.isfile(ada):
-                sys.exit(f"[entrypoint] MAYA_QWEN4_LORA=on, but {ada} is not there - place the adapter file in "
-                         "the models mount by hand (LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA), or set "
-                         "MAYA_QWEN4_LORA=off; the engine would run the stock model silently")
-            digest = hashlib.sha256()
-            with open(ada, "rb") as f:
-                for piece in iter(lambda: f.read(1 << 20), b""):
-                    digest.update(piece)
-            if digest.hexdigest() != lora_sha256:
-                sys.exit(f"[entrypoint] MAYA_QWEN4_LORA=on, but {ada}'s sha256 is {digest.hexdigest()}, not the "
-                         f"pinned {lora_sha256} - the adapter is another version: check it and update the pin in "
-                         "docker/start.py, or set MAYA_QWEN4_LORA=off")
-        elif not os.path.isfile(ada):
-            sys.exit(f"[entrypoint] MAYA_QWEN4_LORA={l}: {ada} is not there - the engine would run the stock "
-                     "model silently")
+    if l and l.lower() not in ("off", "no", "0", "false", "on", "yes", "1", "true"):
+        sys.exit(f"[entrypoint] MAYA_QWEN4_LORA={l}: on or off is needed - the knob does not name a file (the "
+                 "adapter is placed in the models mount by hand)")
+    if l and l.lower() in ("on", "yes", "1", "true"):
+        ada = os.path.join(os.path.dirname(os.path.dirname(q4_root)), "LPFchan",
+                           "Qwen4-35B-A3B-Multilingual-Fix-LoRA", "qwen4-35b-a3b-multilingual-fix.gguf")
+        if not os.path.isfile(ada):
+            sys.exit(f"[entrypoint] MAYA_QWEN4_LORA=on, but {ada} is not there - place the adapter file in "
+                     "the models mount by hand (LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA), or set "
+                     "MAYA_QWEN4_LORA=off; the engine would run the stock model silently")
+        digest = hashlib.sha256()
+        with open(ada, "rb") as f:
+            for piece in iter(lambda: f.read(1 << 20), b""):
+                digest.update(piece)
+        if digest.hexdigest() != lora_sha256:
+            sys.exit(f"[entrypoint] MAYA_QWEN4_LORA=on, but {ada}'s sha256 is {digest.hexdigest()}, not the "
+                     f"pinned {lora_sha256} - the adapter is another version: check it and update the pin in "
+                     "docker/start.py, or set MAYA_QWEN4_LORA=off")
         args = set_flag(args, "--lora", ada)
         args = set_flag(args, "--lora-default", "off")
         c["lora"] = {"file": ada, "model": "Qwen4-35B-A3B", "default": True}
