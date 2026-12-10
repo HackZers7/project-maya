@@ -166,6 +166,10 @@ class cpu_backend final : public backend {
     void set_steer(const steer_table & t) override { ref_.set_steer(t); }
     void clear_steer(steer_kind kind) override { ref_.clear_steer(kind); }
 
+    bool lora() const override { return true; }  // the reference applies the adapter in its head (q4_lora.h)
+    void set_lora(const lora_table & t) override { ref_.set_lora(t); }
+    void clear_lora() override { ref_.clear_lora(); }
+
     append_result append(int32_t seq, const seq_input & in, const append_options & opt) override {
         need(seq);
         // every check before the first step: a refused call changes nothing
@@ -241,7 +245,7 @@ class cpu_backend final : public backend {
                         : (opt.logits == logits_mode::last && last)     ? ref_logits::last
                                                                         : ref_logits::none;
             ref_output out;
-            ref_.forward({sp}, sp.logits == ref_logits::none ? nullptr : &out, opt.cvec, opt.ablate);
+            ref_.forward({sp}, sp.logits == ref_logits::none ? nullptr : &out, opt.cvec, opt.ablate, opt.lora);
             counters_.inputs += (uint64_t) sp.n;
             if (sp.logits != ref_logits::none && !out.logits.empty()) {
                 if (rows_.empty()) {

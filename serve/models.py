@@ -530,6 +530,55 @@ QWEN4MOE_ABLATE_BACKENDS = ("cpu", "cuda", "hip", "intel", "sycl")
 # / .fitted_on / .version metadata; the setup downloads it with the model and records it as cfg["ablate"]["file"]
 ABLATE_SUFFIX = "-refusal-direction.gguf"
 
+# The engines that take a lora adapter on the output head (GEN lora=1; loaded with --lora FILE --lora-default off):
+# maya-qwen4moe (Qwen4-35B-A3B) on its CPU, CUDA, HIP and SYCL backends. v1 adapters touch output.weight only; the
+# adapter file is not downloaded by any setup - it is placed in the model tree by hand (MAYA_QWEN4_LORA's contract).
+LORA_FAMILIES = ("qwen4moe",)
+QWEN4MOE_LORA_BACKENDS = ("cpu", "cuda", "hip", "intel", "sycl")
+
+
+def lora_file(cfg: dict) -> Path | None:
+    """The config's adapter file (cfg["lora"]["file"], else a --lora FILE in its args) when it is on disk."""
+    a = cfg.get("lora") if isinstance(cfg.get("lora"), dict) else {}
+    f = a.get("file") or flag(cfg.get("args") or [], "--lora")
+    p = Path(str(f)).expanduser() if f else None
+    return p if p is not None and p.is_file() else None
+
+
+def lora_choice(cfg: dict) -> dict:
+    """{"available": bool, "why": the reason when not} - the Models page's and the Chat's switch (hidden without)."""
+    fam = family(cfg)
+    if fam not in LORA_FAMILIES or (fam == "qwen4moe" and (cfg.get("backend") or "cuda") not in
+                                    QWEN4MOE_LORA_BACKENDS):
+        why = ("not on this backend (maya-qwen4moe takes an adapter on the CPU, CUDA, HIP and SYCL)"
+               if fam == "qwen4moe" else "not available for this model")
+        return {"available": False, "why": why}
+    if lora_file(cfg) is None:
+        return {"available": False, "why": "no lora adapter file in the model tree (MAYA_QWEN4_LORA places one "
+                                           "there by hand)"}
+    return {"available": True, "why": ""}
+
+
+def lora_default(cfg: dict) -> bool:
+    """The Models page's default for requests that leave `lora` out: cfg["lora"]["default"] (off unless set), or
+    the config's sampling.lora."""
+    a = cfg.get("lora") if isinstance(cfg.get("lora"), dict) else {}
+    return a.get("default") is True or (cfg.get("sampling") or {}).get("lora") is True
+
+
+def lora_args(cfg: dict, args: list) -> list:
+    """args with the adapter loaded, off by default (--lora FILE --lora-default off), where it can be; without an
+    adapter file (or on an engine without the support) none of the two flags - the command as before."""
+    for f in ("--lora", "--lora-default"):
+        args = drop_flag(args, f)
+    p = lora_file(cfg)
+    if p is None or family(cfg) not in LORA_FAMILIES or (
+            family(cfg) == "qwen4moe" and (cfg.get("backend") or "cuda") not in QWEN4MOE_LORA_BACKENDS):
+        return args
+    args = set_flag(args, "--lora", str(p))
+    args = set_flag(args, "--lora-default", "off")
+    return args
+
 
 def ablate_file(cfg: dict) -> Path | None:
     """The config's direction file (cfg["ablate"]["file"], else an --ablate FILE in its args) when it is on disk."""
@@ -583,6 +632,7 @@ def choices(cfg: dict) -> dict:
     refusal-ablation switch (ablate_choice)."""
     out = _choices(cfg)
     out["ablate"] = ablate_choice(cfg)
+    out["lora"] = lora_choice(cfg)
     return out
 
 
@@ -1175,6 +1225,8 @@ def apply(cfg: dict, settings: dict) -> dict:
                 drop_flag(args, "--kv-resident")
     if isinstance(out.get("ablate"), dict):   # (a direction the setup recorded: loaded, off by default)
         args = ablate_args(out, args)
+    if isinstance(out.get("lora"), dict):     # (an adapter the entrypoint recorded: loaded, off by default)
+        args = lora_args(out, args)
     out["args"] = args
     return out
 

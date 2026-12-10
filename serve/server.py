@@ -1897,7 +1897,8 @@ class StrataEngine:
         """`cvec=0|1`: the experimental-speed-projection control vector for this request, when the engine was
         started with one (--control-vector-scaled; an engine without one ignores the key).  Absent = on."""
         on = sampling.get("experimental_speed_projection")
-        return (f" cvec={int(on)}" if isinstance(on, bool) else "") + StrataEngine.ablate_key(sampling)
+        return (f" cvec={int(on)}" if isinstance(on, bool) else "") + StrataEngine.ablate_key(sampling) + \
+            StrataEngine.lora_key(sampling)
 
     @staticmethod
     def ablate_key(sampling: dict) -> str:
@@ -1905,6 +1906,13 @@ class StrataEngine:
         Models page's default for the model, else the Chat's; the engine loaded the direction with --ablate-default off,
         so a line without the key is the line - and the answer - as before).  An engine without a direction ignores it."""
         return " ablate=1" if sampling.get("ablate") is True else ""
+
+    @staticmethod
+    def lora_key(sampling: dict) -> str:
+        """`lora=1`: this request takes the model's lora adapter (the request's `lora`, else the Models page's default;
+        the engine loaded the adapter with --lora-default off, so a line without the key is the stock model).  An
+        engine without an adapter ignores it."""
+        return " lora=1" if sampling.get("lora") is True else ""
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
@@ -3506,6 +3514,14 @@ class Service:
         if ablate is True and (getattr(self.engine, "info", None) or {}).get("ablate") != 1:
             raise ValueError("ablate: this model has no refusal direction loaded (the Models page: a direction file "
                              "for it, and the switch on)")
+        # lora (Qwen4's output-head adapter, the same name on every API): true / false; true needs an engine that
+        # loaded an adapter (INFO lora=1) - else the answer would come back unchanged, which a client could not tell
+        lora = req.get("lora")
+        if lora is not None and not isinstance(lora, bool):
+            raise ValueError("lora: true or false")
+        if lora is True and (getattr(self.engine, "info", None) or {}).get("lora") != 1:
+            raise ValueError("lora: this model has no lora adapter loaded (place the adapter file in the models "
+                             "tree by hand and set MAYA_QWEN4_LORA=on, see docker/start.py)")
         # ignore_eos (vLLM's and llama.cpp's): the tokens that end an answer are banned, so it runs to max_tokens - as
         # llama.cpp does it, through the logit bias, so the text past the model's natural end stays text it would write
         ignore = req.get("ignore_eos")
@@ -9274,6 +9290,8 @@ def maya_parts(a, cfg, config: Path):
         sampling_defaults = maya_quants.model_defaults(cfg)[0]
     if models.ablate_default(cfg):                      # (refusal ablation on by default: the Models page's switch)
         sampling_defaults = {**(sampling_defaults or {}), "ablate": True}
+    if models.lora_default(cfg):                        # (the lora adapter on by default: MAYA_QWEN4_LORA=on)
+        sampling_defaults = {**(sampling_defaults or {}), "lora": True}
     if sampling_defaults:
         pretty = ", ".join(f"{k}={v}" for k, v in sampling_defaults.items())
         print(f"[maya] sampling defaults from the {'config' if 'sampling' in cfg else 'model'}: {pretty}",

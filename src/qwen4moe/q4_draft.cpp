@@ -1010,6 +1010,7 @@ void spec_decoder::flush_carry() {
     ao.logits = logits_mode::none;
     ao.cvec   = s_.cvec;
     ao.ablate = s_.ablate;
+    ao.lora   = s_.lora;
     ao.pcie_frac = s_.pcie_frac;
     in.pos    = first_positions((size_t) in.n);
     const clk::time_point t = clk::now();
@@ -1481,6 +1482,7 @@ void spec_decoder::round() {
     ao.logits        = p.logits;
     ao.cvec          = s_.cvec;
     ao.ablate        = s_.ablate;
+    ao.lora          = s_.lora;
     ao.pcie_frac     = s_.pcie_frac;
     ao.spec_verify   = p.spec_verify;
     ao.verify_window = p.verify_window;

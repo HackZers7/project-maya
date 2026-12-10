@@ -297,7 +297,8 @@ class Settings(unittest.TestCase):
                                               "kv_streaming": True, "kv_resident": None, "cpu_threads": None,
                                               "reserve_gb": None, "prefill_chunk": None, "cache_gb": None,
                                               "dspark_conf": None})
-        self.assertEqual({k: v for k, v in M.choices(cfg).items() if k != "ablate"}, {"draft": ["dspark", "none"], "images": True})
+        self.assertEqual({k: v for k, v in M.choices(cfg).items() if k not in ("ablate", "lora")},
+                         {"draft": ["dspark", "none"], "images": True})
         new = M.apply(cfg, {"context": 262144, "draft": "dspark", "images": False, "tp": 2, "kv_cache": "fp8",
                             "kv_resident": 65536, "cpu_threads": 24})
         a = new["args"]
@@ -323,7 +324,8 @@ class Settings(unittest.TestCase):
         # a pack without the drafter or the tower: neither offered
         bare = M.read(mm3_cfg(self.d, "maya-mm3-b.json", drafter=False, vision=False))
         self.assertEqual(M.choices(bare)["ablate"]["available"], False)
-        self.assertEqual({k: v for k, v in M.choices(bare).items() if k != "ablate"}, {"draft": ["none"], "images": False})
+        self.assertEqual({k: v for k, v in M.choices(bare).items() if k not in ("ablate", "lora")},
+                         {"draft": ["none"], "images": False})
         with self.assertRaisesRegex(ValueError, "no DSpark drafter"):
             M.apply(bare, {"draft": "dspark"})
         self.assertEqual(M.quant_label(cfg, Path("maya-mm3.json")), "EXL3 3.5 bpw")
@@ -633,7 +635,8 @@ class Settings(unittest.TestCase):
                                               "images": False, "draft": "none", "tp": "auto", "cpu_threads": 12,
                                               "reserve_gb": 0.5, "prefill_chunk": 256, "kv": "auto"})
         self.assertEqual(M.choices(cfg), {"draft": ["none"], "images": False,
-                                          "ablate": {"available": False, "why": "not available for this model"}})
+                                          "ablate": {"available": False, "why": "not available for this model"},
+                                          "lora": {"available": False, "why": "not available for this model"}})
         self.assertEqual(M.quant_label(cfg, Path("maya-hy4-flash-maya-xs.json")), "Maya-XS")
         before = list(cfg["args"])
         self.assertEqual(M.apply(cfg, {})["args"], before)                      # (a save that changes nothing)

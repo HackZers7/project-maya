@@ -1710,6 +1710,39 @@ thinking off and on pooled, fitted on UD-Q4_K_XL; `fit`'s own pick (the layer wh
 prompts best, 17) still refused 88% of 25 held-out prompts at scale 1 and 12% at 1.5, so the layer and the scale came
 from measured refusal rates, not from the separation score.
 
+## LoRA per request (`lora`, Qwen4)
+
+A lora adapter on the output head can be switched on and off per request, like the refusal direction above: the engine
+loads it once (`--lora FILE --lora-default off`) and each request says whether its passes take it. The name is
+`"lora": true` or `false` on the same APIs as `ablate`; a request that leaves it out takes the model's default (the
+config's `lora.default`). Off by default everywhere.
+
+Today this is Qwen4-35B-A3B's (`maya-qwen4moe`, on its CPU, CUDA, HIP and SYCL backends) and one adapter family:
+v1 reads llama.cpp's adapter GGUF (`general.type` `adapter`, `adapter.type` `lora`, the pair
+`output.weight.lora_a` / `output.weight.lora_b`) and applies adapters that touch `output.weight` only - LPFchan's
+`Qwen4-35B-A3B-Multilingual-Fix-LoRA` (rank 37, the multilingual fix) is one; any other tensor in the file is refused
+at load. The correction runs beside the output projection on every path - the token, the verify windows, the prompt
+chunks and the batched rows of `--parallel` - as `logits += scale * B (A x)` with `scale = adapter.lora.alpha /
+rank` (1 without the key), on the CPU in the reference's head and on the GPU backends as plain f32 matrix products in
+the tail, per vocab slice on a tensor-parallel head. The MTP drafter only proposes and its head is not adapted, as
+with steering: the trunk that checks every draft runs adapted. The adapter composes with the refusal direction and
+the control vector (independent epilogues; a conversation's cache is keyed on the three together, so a change starts
+it over).
+
+How it runs: the engine says `INFO lora=1 lora_default=N` when an adapter is loaded. A request with the adapter on
+carries `lora=1` on its engine line; one with it off carries nothing, so its line and its answer are the stock
+model's. No setup downloads an adapter: the file is placed in the models folder by hand - the container's
+`MAYA_QWEN4_LORA=on` expects it at `<models>/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA/
+qwen4-35b-a3b-multilingual-fix.gguf` and checks its sha256 against the pin in `docker/start.py`, exiting with a clear
+message when the file is missing or another version (any other value of the knob names a file path directly). The
+Models page shows no switch without a file on disk.
+
+| Setting | Default | |
+| --- | --- | --- |
+| `lora` (request field) | the model's default | `true` / `false`; `true` needs a loaded adapter (else a 400) |
+| `--lora-default on\|off` (engine) | on (the startup flag) | off: loaded, taken only for requests with `lora=1` |
+| `MAYA_QWEN4_LORA` (container) | off | on: the pinned adapter loaded, the page default on |
+
 ## Model load options per request (`load-options`)
 
 A request can steer how its model is *loaded* - the engine's environment and whether the vision tower is on - with one

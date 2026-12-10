@@ -43,6 +43,8 @@
 
 #pragma once
 
+#include "q4_lora.h"  // lora_table (set_lora)
+
 #include "q4_gguf.h"  // q4::error
 
 #include <cstddef>
@@ -194,6 +196,7 @@ struct append_options {
                                                 // smaller steps, never larger ones
     bool                 cvec          = false; // this call's inputs run with the loaded control vector
     bool                 ablate        = false; // ... with the refusal direction projected out of the writes
+    bool                 lora          = false; // ... with the loaded lora adapter on the output head
     float                pcie_frac     = -1.0f; // >= 0: override PCIe share for non-VRAM experts (0..1; < 0: default)
     bool                 spec_verify   = false; // speculative verify call: backend saves per-token state for verify_commit
     bool                 verify_window = false; // keep intermediate device state for window_keep()
@@ -217,6 +220,7 @@ struct step_input {
     bool                 cvec       = false;   // this entry's input runs with the loaded control vector
     bool                 ablate     = false;   // ... with the refusal direction projected out (append_options::ablate):
                                                // each entry is its own conversation, so a batch may mix the settings
+    bool                 lora       = false;   // ... with the loaded lora adapter on the output head
 };
 
 class backend {
@@ -270,6 +274,7 @@ class backend {
             ao.logits_out = s.logits_out;
             ao.cvec       = s.cvec;
             ao.ablate     = s.ablate;
+            ao.lora       = s.lora;
             append(s.seq, one, ao);
         }
     }
@@ -318,6 +323,21 @@ class backend {
     }
     // Forgets the table of that kind (a later call that asks for it appends without it).
     virtual void clear_steer(steer_kind kind) { (void) kind; }
+
+    // --- lora adapter on the output head (optional) -------------------------------------------------------------
+    // True when this backend applies a lora_table (set_lora and append_options::lora). The adapter changes the output
+    // projection's logits only (q4_lora.h); a request switches it on with append_options::lora, like steering.
+    virtual bool lora() const {
+        return false;
+    }
+    // Holds the adapter for the calls whose append_options ask for it; replaces the one held. Throws q4::error
+    // (changing nothing) on a table that is not the model's (a rank or a shape that does not fit the output head).
+    virtual void set_lora(const lora_table & table) {
+        (void) table;
+        throw error("this backend does not take a lora adapter");
+    }
+    // Forgets the adapter (a later call that asks for it appends without it).
+    virtual void clear_lora() {}
 
     // --- drafting (optional) ------------------------------------------------------------------------------------
     // The model's own MTP head (backend_info::mtp): up to n_max greedy draft tokens that follow `last` (the token

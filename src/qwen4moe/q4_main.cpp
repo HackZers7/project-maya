@@ -268,6 +268,8 @@ struct args {
     bool                 ablate_default = true; // --ablate-default on|off
     int                  ablate_layer   = -1;   // --ablate-layer N
     double               ablate_scale   = 0.0;  // --ablate-scale F (0: the file's maya.ablate.scale, else 1)
+    std::string          lora_file;             // --lora FILE (an adapter GGUF; output.weight only, q4_lora.h)
+    bool                 lora_default = true;   // --lora-default on|off
     std::vector<std::string> gpu_only;  // accepted, unused on the CPU path: "--gpus 0,1", ...
     std::vector<int>         gpus;            // --gpus: the GPU backend's devices (empty: every one it sees)
     double                   reserve_gb = -1.0;  // --reserve-gb: VRAM the GPU backend leaves free a device (< 0: its own)
@@ -371,6 +373,9 @@ const char * const USAGE =
     "  --ablate-default on|off  on (default): every request projects it; off: only those with ablate=1\n"
     "  --ablate-layer N         which direction.N of the file (default: its only one)\n"
     "  --ablate-scale F         the strength (default: the file's maya.ablate.scale, else 1)\n"
+    "  --lora F                 a lora adapter (an adapter GGUF, output.weight only) on the output head's logits;\n"
+    "                           --serve requests switch it (lora=1 / lora=0), INFO lora=1 lora_default=N\n"
+    "  --lora-default on|off    on (default): every request takes it; off: only those with lora=1\n"
     "  --parallel N             conversations at once, a sequence each (default 1; a GEN then carries rid=<id>)\n"
     "  --tp N                   tensor parallel across N GPUs (default 1; shards GDN/attn heads & MoE experts)\n"
     "  --prompt-cache N         restore points kept per conversation, 0..64 (default MAYA_Q4_SNAPSHOTS, 8)\n"
@@ -756,6 +761,15 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 return f + " needs a number above 0";
             }
             a.ablate_scale = sc;
+        } else if (f == "--lora") {
+            if (!value(a.lora_file) || a.lora_file.empty()) {
+                return f + " needs a file";
+            }
+        } else if (f == "--lora-default") {
+            if (!value(v) || (v != "on" && v != "off")) {
+                return "--lora-default needs on or off";
+            }
+            a.lora_default = v == "on";
         } else if (f == "--gpus" || f == "--reserve-gb" || f == "--layer-split") {
             if (!value(v)) {
                 return f + " needs a value";
@@ -1677,7 +1691,7 @@ int run(int argc, char ** argv) {
     }
     // residual steering (PARITY.md rows control-vectors and ablation): the tables the backend applies to the requests
     // that switch them. A file the user named is loaded here or the run fails (nothing runs unsteered unnoticed).
-    bool        cvec_loaded = false, ablate_loaded = false;
+    bool        cvec_loaded = false, ablate_loaded = false, lora_loaded = false;
     std::string cvec_desc, ablate_desc;
     if (!a.cvec_files.empty()) {
         try {
@@ -1729,7 +1743,27 @@ int run(int argc, char ** argv) {
             return fail(e.what(), 1);
         }
     }
-
+    if (!a.lora_file.empty()) {
+        try {
+            if (!be->lora()) {
+                return fail("this backend cannot take a lora adapter", 1);
+            }
+            std::vector<std::string> notes;
+            const q4::lora_table     t =
+                q4::load_lora_adapter(a.lora_file, (int64_t) hp.n_embd, (int64_t) hp.n_vocab, &notes);
+            be->set_lora(t);
+            for (const std::string & n : notes) {
+                say("maya-qwen4moe: WARNING - " + n);
+            }
+            lora_loaded = true;
+            say("maya-qwen4moe: lora adapter rank " + std::to_string(t.rank) + " on output.weight from " +
+                a.lora_file + ", scale " + strf("%g", (double) t.scale) + "; INFO lora=1 lora_default=" +
+                (a.lora_default ? "1" : "0") +
+                (a.lora_default ? " (every request takes it)" : " (only a request with lora=1)"));
+        } catch (const std::exception & e) {
+            return fail(e.what(), 1);
+        }
+    }
     if (a.ids_mode && a.parts_check) {
         q4::parts_check_options po;
         po.ids       = a.ids;
@@ -1770,6 +1804,7 @@ int run(int argc, char ** argv) {
         io.dump_logits = a.dump_logits;
         io.cvec        = cvec_loaded;
         io.ablate      = ablate_loaded && a.ablate_default;
+        io.lora        = lora_loaded && a.lora_default;
         // --temperature above 0 samples, --greedy picks the largest logit whatever --temperature says; without a
         // --seed a sampled run draws one and reports it, so a run can be repeated (a greedy run has no seed)
         io.sampled = a.temperature > 0.0f && !a.greedy;
@@ -1876,6 +1911,8 @@ int run(int argc, char ** argv) {
     so.cvec_loaded    = cvec_loaded;
     so.ablate_loaded  = ablate_loaded;
     so.ablate_default = a.ablate_default;
+    so.lora_loaded    = lora_loaded;
+    so.lora_default   = a.lora_default;
     so.info_extra.push_back(std::string("spec_ref=") + q4::check::k_spec_ref);
     so.snapshot_written = written;
     so.no_reuse         = no_reuse;

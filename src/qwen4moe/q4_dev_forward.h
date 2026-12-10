@@ -119,6 +119,12 @@ inline uint64_t q4_route_stage_bytes(int64_t n_embd) {
     return q4_route_stage_cur + 8ull * (uint64_t) n_embd * 4u;
 }
 
+// The lora epilogue's constants (q4_lora.h; set_lora): the B correction runs in vocab blocks over the B_LORA scratch
+// (corr [T_cap][q4a_lora_blk] at its start, tmp [T_cap][rank] after it), and an adapter of rank above
+// q4a_lora_rank_cap is refused on this backend.
+constexpr int32_t q4a_lora_blk      = 16384;
+constexpr int32_t q4a_lora_rank_cap = 1024;
+
 struct q4_fwd {
     // the layer split (design 6.1): this device's trunk layers [il0, il1) (il1 < 0: to the end); the first takes the
     // token rows, the last computes the head, last_h and the MTP block. The step's residual crosses to the next part
@@ -229,6 +235,15 @@ struct q4_fwd {
     std::vector<float>   steer_cvec_scale;
     bool                 steer_cvec_add = false;
     bool                 steer_cvec_on  = false;
+    // lora adapter on the output head (set_lora; q4_lora.h): with `lora_on` the tail's logits rows become
+    // logits += lora_b @ (lora_a @ x) after the output projection (run_tail_logits: a plain-mm pair over the f32
+    // pair plus an elem add, in vocab blocks over the B_LORA scratch). The strength is folded into lora_a on upload;
+    // lora_b is this device's output rows [tp_vn][rank] (a sharded head's slice). The MTP block (a drafter) never
+    // takes it, as with steering.
+    bool          lora_on   = false;
+    const float * lora_a    = nullptr;  // device [rank][E], the epilogue strength folded in
+    const float * lora_b    = nullptr;  // device [tp_vn][rank]
+    int32_t       lora_rank = 0;
     // host scratch
     std::vector<float>   h_f;
     std::vector<int32_t> h_i;

@@ -25,6 +25,7 @@
 //   (sampling: q4_sampler.h), think_budget think_end think_end_also (6.2), think_soft think_stop think_weak think_dig
 //   (6.4), logprobs (LP lines, 4.5), cvec=0|1 (the control vector for this request; absent = on, and ignored without
 //   INFO cvec), ablate=0|1 (the refusal direction; absent = INFO ablate_default, and ignored without INFO ablate),
+//   lora=0|1 (the lora adapter; absent = INFO lora_default, and ignored without INFO lora),
 //   and stop_ids=<id,...>, an
 //   engine extension that adds end ids for one request (the server sends none), cold=0|1 (reuse off for this
 //   request: every prompt read from 0; MAYA_Q4_NO_REUSE does it for every request) and marks=<p>,... tail=<p>
@@ -128,6 +129,8 @@ struct serve_options {
                                                  // request's `cvec=0|1` switches it
     bool                 ablate_loaded  = false;  // INFO ablate: a refusal direction is loaded (--ablate)
     bool                 ablate_default = true;   // INFO ablate_default: requests without `ablate` project it out
+    bool                 lora_loaded    = false;  // INFO lora: a lora adapter is loaded (--lora)
+    bool                 lora_default   = true;   // INFO lora_default: requests without `lora` take it
     // The watchdog (PROTOCOL.md 1.6, INFO watchdog_s): a request that writes no line for this long (a PP or a T; the
     // time a write to stdout blocks does not count) is a hang; the engine says so on stderr naming "issue #29" and
     // ends with exit code 4. 0: off. on_hang (tests): called with that line instead, and the session goes on.

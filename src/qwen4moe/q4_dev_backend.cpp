@@ -1281,7 +1281,8 @@ class dev_backend final : public q4::backend {
         }
         const bool do_cvec   = opt.cvec && steer_set_[0];
         const bool do_ablate = opt.ablate && steer_set_[1];
-        const int32_t steer_mask = (do_cvec ? 1 : 0) | (do_ablate ? 2 : 0);
+        const bool do_lora   = opt.lora && lora_set_;
+        const int32_t steer_mask = (do_cvec ? 1 : 0) | (do_ablate ? 2 : 0) | (do_lora ? 4 : 0);
         const float   step_pcie  = opt.pcie_frac >= 0.0f ? std::max(0.0f, std::min(1.0f, opt.pcie_frac))
                                                          : std::max(0.0f, std::min(1.0f, opt_.pcie_share));
         if (in.embd != nullptr) {
@@ -1290,6 +1291,7 @@ class dev_backend final : public q4::backend {
         for (int p = 0; p < n_parts(); ++p) {
             pf(p).steer_cvec_on = do_cvec;
             pf(p).ablate        = do_ablate;
+            pf(p).lora_on       = do_lora;
             pf(p).pcie_share      = step_pcie;
             pf(p).has_3d_pos      = S.has_3d_pos;
         }
@@ -1522,19 +1524,27 @@ class dev_backend final : public q4::backend {
         const int32_t p_cap = builder_->layout().pools_cap;
         const int32_t flags = opt_.repeatable ? q4_step_repeatable : 0;
 
-        for (int p = 0; p < n_parts(); ++p) {
-            pf(p).steer_cvec_on = false;
-            pf(p).ablate        = false;
-            pf(p).pcie_share      = opt_.pcie_share;
-        }
+        // the setting each entry steps with, as a steer mask: a batched step runs one setting (a captured step's
+        // kernel list is per steer mask), so the chunks below are kept setting-homogeneous, sorted here into
+        // setting-major order; a conversation keeps its own setting across rounds
+        const auto grp = [&](const q4::step_input * s) {
+            return (int32_t) ((s->cvec && steer_set_[0] ? 1 : 0) | (s->ablate && steer_set_[1] ? 2 : 0) |
+                              (s->lora && lora_set_ ? 4 : 0));
+        };
+        std::stable_sort(valid.begin(), valid.end(),
+                         [&](const q4::step_input * a, const q4::step_input * b) { return grp(a) < grp(b); });
 
         size_t pos = 0;
         while (pos < valid.size()) {
             std::vector<const q4::step_input *> chunk;
             int32_t                             new_pools = 0;
+            const int32_t                       want      = grp(valid[pos]);
             while (pos < valid.size() && (int32_t) chunk.size() < B_cap) {
                 const q4::step_input * s   = valid[pos];
                 bool                   dup = false;
+                if (grp(s) != want) {
+                    break;
+                }
                 for (const q4::step_input * prev : chunk) {
                     if (prev->seq == s->seq) {
                         dup = true;
@@ -1565,8 +1575,18 @@ class dev_backend final : public q4::backend {
                 q4::append_options ao;
                 ao.logits     = q4::logits_mode::last;
                 ao.logits_out = s.logits_out;
+                ao.cvec       = s.cvec;
+                ao.ablate     = s.ablate;
+                ao.lora       = s.lora;
                 append(s.seq, one, ao);
                 continue;
+            }
+
+            for (int p = 0; p < n_parts(); ++p) {
+                pf(p).steer_cvec_on = (want & 1) != 0;
+                pf(p).ablate        = (want & 2) != 0;
+                pf(p).lora_on       = (want & 4) != 0;
+                pf(p).pcie_share      = opt_.pcie_share;
             }
 
             const int64_t B = (int64_t) chunk.size();
@@ -1632,7 +1652,7 @@ class dev_backend final : public q4::backend {
             if (br.step.T >= 1 && br.step.T <= 8) {
                 rpc_g.activate();
             }
-            run_step(br.step, 0);
+            run_step(br.step, want);
 
             if (tp_n_ > 1 && tp_plan_.tp_head) {
                 const int64_t vr      = pf(0).tp_vn;
@@ -2145,6 +2165,70 @@ class dev_backend final : public q4::backend {
                 pf(p).abl_scale.clear();
                 pf(p).ablate = false;
             }
+        }
+    }
+
+    bool lora() const override { return true; }
+
+    void set_lora(const q4::lora_table & t) override {
+        const q4::hparams & hp = m_.hp();
+        if (t.rank <= 0 || t.rank > q4a_lora_rank_cap) {
+            throw error("lora: a rank of " + std::to_string(t.rank) + "; this backend takes at most " +
+                        std::to_string(q4a_lora_rank_cap));
+        }
+        if (t.n_embd != (int32_t) hp.n_embd || t.n_vocab != (int32_t) hp.n_vocab) {
+            throw error("lora: a table for hidden " + std::to_string(t.n_embd) + ", vocab " +
+                        std::to_string(t.n_vocab) + "; the model's output head is hidden " +
+                        std::to_string(hp.n_embd) + ", vocab " + std::to_string(hp.n_vocab));
+        }
+        if ((int64_t) t.a.size() < (int64_t) t.rank * hp.n_embd ||
+            (int64_t) t.b.size() < (int64_t) hp.n_vocab * t.rank) {
+            throw error("lora: the table's a/b rows are shorter than its rank and the model's sizes");
+        }
+        // the strength folds into A on upload (a' = scale * a); B goes per part, this device's output rows only
+        std::vector<float> a((size_t) t.rank * hp.n_embd);
+        for (size_t i = 0; i < a.size(); ++i) {
+            a[i] = t.a[i] * t.scale;
+        }
+        sync_all();
+        clear_graphs();
+        if (lora_a_dev_.empty()) {
+            lora_a_dev_.resize((size_t) n_parts(), nullptr);
+            lora_b_dev_.resize((size_t) n_parts(), nullptr);
+            for (int p = 0; p < n_parts(); ++p) {
+                const int64_t vn = pf(p).tp_vn > 0 ? pf(p).tp_vn : (int64_t) hp.n_vocab;
+                lora_a_dev_[(size_t) p] = static_cast<float *>(take_on(pf(p).L.dev, a.size() * sizeof(float)));
+                lora_b_dev_[(size_t) p] =
+                    static_cast<float *>(take_on(pf(p).L.dev, (size_t) vn * (size_t) t.rank * sizeof(float)));
+            }
+            lora_rank_ = t.rank;
+        } else if (lora_rank_ != t.rank) {
+            throw error("lora: the held buffers are for rank " + std::to_string(lora_rank_) +
+                        "; a new rank needs the backend rebuilt");
+        }
+        for (int p = 0; p < n_parts(); ++p) {
+            const int64_t v0 = pf(p).tp_v0;
+            const int64_t vn = pf(p).tp_vn > 0 ? pf(p).tp_vn : (int64_t) hp.n_vocab;
+            ops_->copy(pf(p).L, lora_a_dev_[(size_t) p], a.data(), a.size() * sizeof(float));
+            ops_->copy(pf(p).L, lora_b_dev_[(size_t) p], t.b.data() + (size_t) v0 * (size_t) t.rank,
+                       (size_t) vn * (size_t) t.rank * sizeof(float));
+            pf(p).lora_a    = lora_a_dev_[(size_t) p];
+            pf(p).lora_b    = lora_b_dev_[(size_t) p];
+            pf(p).lora_rank = t.rank;
+        }
+        lora_set_ = true;
+        sync_all();
+    }
+
+    void clear_lora() override {
+        sync_all();
+        clear_graphs();
+        lora_set_ = false;
+        for (int p = 0; p < n_parts(); ++p) {
+            pf(p).lora_a    = nullptr;
+            pf(p).lora_b    = nullptr;
+            pf(p).lora_rank = 0;
+            pf(p).lora_on   = false;
         }
     }
 
@@ -4673,6 +4757,10 @@ class dev_backend final : public q4::backend {
         steer_dev_[1].clear();
         steer_set_[0]    = false;
         steer_set_[1]    = false;
+        lora_a_dev_.clear();
+        lora_b_dev_.clear();
+        lora_set_        = false;
+        lora_rank_       = 0;
         f_               = q4_fwd();
         if (tiers_) {
             try {
@@ -5807,6 +5895,10 @@ class dev_backend final : public q4::backend {
     std::map<int32_t, draft_chain_t> draft_chains_;
     bool                             steer_set_[2] = {false, false};
     std::vector<float *>             steer_dev_[2];      // [kind][part]: device direction tables [n_layer][n_embd]
+    bool                             lora_set_ = false;
+    int32_t                          lora_rank_ = 0;     // the rank lora_a_dev_/lora_b_dev_ are sized for
+    std::vector<float *>             lora_a_dev_;        // [part]: [rank][n_embd] f32, the strength folded in
+    std::vector<float *>             lora_b_dev_;        // [part]: [tp_vn][rank] f32, the device's output rows
     // the layers of a state record (docs/qwen4moe/STATE.md section 2), in layer order
     std::vector<int32_t> attn_layers_;  // the trunk's attention layers
     std::vector<int32_t> gdn_layers_;   // its linear (Gated DeltaNet) layers

@@ -304,6 +304,35 @@ class Writing(Base):
         self.assertFalse(M.choices(none)["ablate"]["available"])
         self.assertFalse({"--ablate", "--ablate-default"} & set(M.ablate_args(none, list(none["args"]))))
 
+    def test_lora_flags_with_an_adapter_file(self):
+        """maya-qwen4moe takes --lora: an adapter file the entrypoint recorded is loaded, off by default, on every
+        backend that applies it (the CPU, CUDA, HIP and SYCL - an Intel config's "intel"); no setup downloads the
+        file - it is placed in the models tree by hand, and without it there is neither the switch nor the flags."""
+        quant_files(self.model)
+        adapter = self.model.parent / "LPFchan" / "Qwen4-35B-A3B-Multilingual-Fix-LoRA" / \
+            "qwen4-35b-a3b-multilingual-fix.gguf"
+        adapter.parent.mkdir(parents=True, exist_ok=True)
+        adapter.write_bytes(b"GGUF")
+        self.assertIn("qwen4moe", M.LORA_FAMILIES)
+        self.assertEqual(M.QWEN4MOE_LORA_BACKENDS, ("cpu", "cuda", "hip", "intel", "sycl"))
+        for backend in ("cpu", None, "hip", "intel"):                     # (None: the setup's default, cuda)
+            kw = {"backend": backend} if backend else {}
+            _, cfg = setup_config(self.root, self.models, lora={"file": str(adapter), "default": True}, **kw)
+            self.assertTrue(M.choices(cfg)["lora"]["available"], backend)
+            self.assertEqual(M.lora_args(cfg, ["--serve"]),
+                             ["--serve", "--lora", str(adapter), "--lora-default", "off"], backend)
+            self.assertTrue(M.lora_default(cfg), backend)                  # (the entrypoint recorded the default)
+
+        _, other = setup_config(self.root, self.models, lora={"file": str(adapter)})
+        other["backend"] = "metal"                                         # (a backend that does not apply it)
+        self.assertFalse(M.choices(other)["lora"]["available"])
+        self.assertIn("backend", M.choices(other)["lora"]["why"])
+        self.assertFalse({"--lora", "--lora-default"} & set(M.lora_args(other, list(other["args"]))))
+
+        _, none = setup_config(self.root, self.models)                     # (no adapter file: no switch, no flags)
+        self.assertFalse(M.choices(none)["lora"]["available"])
+        self.assertFalse({"--lora", "--lora-default"} & set(M.lora_args(none, list(none["args"]))))
+
 
 class Files(Base):
     def test_runs_from(self):

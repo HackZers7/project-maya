@@ -266,6 +266,8 @@ struct gen_req {
     bool                 cvec       = true;  // the control vector for this request (absent = on)
     bool                 ablate     = false; // the refusal direction: absent = --ablate-default (has_ablate)
     bool                 has_ablate = false; // the request carried ablate=0|1
+    bool                 lora       = false; // the lora adapter: absent = --lora-default (has_lora)
+    bool                 has_lora   = false; // the request carried lora=0|1
     float                pcie_frac  = -1.0f; // pcie_frac=0..1 override for hybrid CPU expert lane (< 0: default)
     convo_marks          marks;              // marks= tail= shared= (7.4)
     bool                 cold = false;       // cold=1: reuse off for this request (every prompt read from 0)
@@ -293,6 +295,8 @@ struct gen_req {
         cvec       = true;
         ablate     = false;
         has_ablate = false;
+        lora       = false;
+        has_lora   = false;
         pcie_frac  = -1.0f;
         marks      = convo_marks();
         cold       = false;
@@ -468,6 +472,12 @@ std::string parse_gen(const std::string & line, uint32_t n_vocab, int logprobs_m
             }
             r.ablate     = v == 1;
             r.has_ablate = true;
+        } else if (k == "lora") {  // 1: take the lora adapter (0: the request says not to)
+            if (!whole() || v < 0 || v > 1) {
+                return bad("0 or 1 is needed");
+            }
+            r.lora     = v == 1;
+            r.has_lora = true;
         } else if (k == "pcie_frac") {  // 0..1: PCIe vs CPU expert split for this request
             if (!real() || x < 0.0f || x > 1.0f) {
                 return bad("a number from 0 to 1 is needed");
@@ -1000,6 +1010,9 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
     if (opt.ablate_loaded) {
         l += strf(" ablate=1 ablate_default=%d", opt.ablate_default ? 1 : 0);
     }
+    if (opt.lora_loaded) {
+        l += strf(" lora=1 lora_default=%d", opt.lora_default ? 1 : 0);
+    }
     // the conversation state's size (7.5): kv_cap, one conversation at the full context; the watchdog (1.6)
     l += " kv_cap=" + num(kv_cap_mib(be, opt), 3) + " watchdog_s=" + strf("%g", std::max(0.0, opt.watchdog_s));
     // where the weights are read from (ik2's INFO path=, the same key with this build's one value)
@@ -1400,7 +1413,7 @@ struct serve_session::impl {
         std::vector<int64_t>                    snap_at;     // cv.prepare's points for this prompt
         prompt_plan                             plan;        // its pieces (a picture's rows among the text's tokens)
         std::string                             picture_sig; // the pictures its state was read with
-        bool             cvec_on = false, ablate_on = false;  // its request's steering (the single path's rule)
+        bool             cvec_on = false, ablate_on = false, lora_on = false;  // its request's steering (the single path's rule)
         int32_t          pending = -1;      // the token written, not yet appended (the batched step)
         bool             fresh   = false;   // logits holds the row to pick from
         uint64_t         used    = 0;       // when this slot was last used
@@ -1891,6 +1904,7 @@ struct serve_session::impl {
         // key; one that is not loaded is not applied (the key is then moot, PROTOCOL.md 3.2)
         const bool cvec_on   = opt.cvec_loaded && r.cvec;
         const bool ablate_on = opt.ablate_loaded && (r.has_ablate ? r.ablate : opt.ablate_default);
+        const bool lora_on   = opt.lora_loaded && (r.has_lora ? r.lora : opt.lora_default);
 
         for (int32_t id : r.stop_ids) {
             if (end_mask[(size_t) id] == 0) {
@@ -1905,8 +1919,10 @@ struct serve_session::impl {
                 append_options ao;
                 ao.cvec      = cvec_on;
                 ao.ablate    = ablate_on;
+                ao.lora      = lora_on;
                 ao.pcie_frac = r.pcie_frac;
-                cv.set_steer((cvec_on ? 1u : 0u) | (ablate_on ? 2u : 0u));  // (a change starts the conversation over)
+                cv.set_steer((cvec_on ? 1u : 0u) | (ablate_on ? 2u : 0u) |
+                             (lora_on ? 4u : 0u));  // (a change starts the conversation over)
                 // (a prompt whose pictures are not the ones its state was read with cannot go on from that state)
                 const bool pictures_differ = plan.has_pictures() && plan.signature != last_picture_sig;
                 reused            = cv.prepare(r.ids, r.marks, ao.snap_at,
@@ -1999,6 +2015,7 @@ struct serve_session::impl {
                     ds.want_lp      = want_lp;
                     ds.cvec         = cvec_on;
                     ds.ablate       = ablate_on;
+                    ds.lora         = lora_on;
                     ds.pcie_frac    = r.pcie_frac;
                     ds.draft        = r.draft;
                     ds.more         = opt.ext_drafters;
@@ -2335,7 +2352,7 @@ struct serve_session::impl {
         }
         if (!s.prepared) {
             // the steering setting the conversation is read with: a change starts it over (as in the single path)
-            s.cv->set_steer((s.cvec_on ? 1u : 0u) | (s.ablate_on ? 2u : 0u));
+            s.cv->set_steer((s.cvec_on ? 1u : 0u) | (s.ablate_on ? 2u : 0u) | (s.lora_on ? 4u : 0u));
             // (a prompt whose pictures are not the ones its state was read with starts over, as in the single path)
             const bool other = s.plan.has_pictures() && s.plan.signature != s.picture_sig;
             s.reused   = s.cv->prepare(s.r.ids, s.r.marks, s.snap_at, opt.no_reuse || s.r.cold || other);
@@ -2363,6 +2380,7 @@ struct serve_session::impl {
         ao.chunk      = chunk;
         ao.cvec       = s.cvec_on;
         ao.ablate     = s.ablate_on;
+        ao.lora       = s.lora_on;
         const int64_t skip = off - pc->at;
         seq_input     pin;
         pin.n = chunk;
@@ -2504,6 +2522,7 @@ struct serve_session::impl {
                 si.logits_out = &s.logits;
                 si.cvec       = s.cvec_on;  // each conversation with its own setting (a batch may mix them)
                 si.ablate     = s.ablate_on;
+                si.lora       = s.lora_on;
                 items.push_back(si);
                 owners.push_back(&s);
             }
@@ -2642,6 +2661,7 @@ struct serve_session::impl {
         // on by the request's key, the direction's absent key by --ablate-default
         s.cvec_on   = opt.cvec_loaded && s.r.cvec;
         s.ablate_on = opt.ablate_loaded && (s.r.has_ablate ? s.r.ablate : opt.ablate_default);
+        s.lora_on   = opt.lora_loaded && (s.r.has_lora ? s.r.lora : opt.lora_default);
         s.snap_at.clear();
         s.pending = -1;
         s.fresh   = false;

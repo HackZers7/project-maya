@@ -54,6 +54,7 @@ enum : int {
     B_RL, B_XS, B_GU, B_ACT, B_DOWN, B_SHGU, B_SHACT, B_SH, B_SG,               // MoE (B_XS, B_GU unused)
     B_PKEY, B_PVAL, B_PKEYN, B_PQ, B_PGATE, B_PGATED, B_PNORM,                  // PLE
     B_HIN, B_CAT, B_HD,                                                         // MTP: h rows, [e; h], draft h
+    B_LORA,                                                                     // the lora epilogue's blocks
     B_N
 };
 
@@ -2574,6 +2575,38 @@ struct runner {
         hc_mix(B(B_RES) + r0 * d.D, st.n_out, V.head_norm, V.head_down, V.head_up, q4_wdesc{}, q4_wdesc{}, 0,
                B(B_CUR), false);
         mmc(q4fast_head, V.output, B(B_CUR), d.E, st.n_out, f.logits, ldy_out);
+        if (f.lora_on && f.lora_a != nullptr && f.lora_b != nullptr && f.lora_rank > 0) {
+            lora_head(ldy_out);
+        }
+    }
+
+    // The lora epilogue (q4_lora.h): tmp[t][k] = lora_a[k] . x[t] over the head's mixed rows, then per vocab block
+    // corr[t][v] = lora_b[v0+v] . tmp[t] and logits[t][v0+v] += corr[t][v]. Plain f32 mm's plus an elem add, so the
+    // step queues exactly the kernels it queues without the adapter when lora_on is off, and the op count is fixed
+    // while lora_on is on (the block loop's trip count does not depend on the step's T).
+    void lora_head(int64_t ldy_out) {
+        const int64_t r   = f.lora_rank;
+        const int64_t vn  = f.tp_vn > 0 ? (int64_t) f.tp_vn : (int64_t) hp.n_vocab;
+        float *       scr = B(B_LORA);
+        float *       tmp = scr + (int64_t) f.T_cap * q4a_lora_blk;
+        q4_wdesc      wa{};
+        wa.data      = reinterpret_cast<const uint8_t *>(f.lora_a);
+        wa.type      = q4::T_F32;
+        wa.row_bytes = q4::row_bytes(q4::T_F32, d.E);
+        wa.n_in      = (int32_t) d.E;
+        wa.n_out     = (int32_t) r;
+        mm(wa, B(B_CUR), d.E, st.n_out, tmp, r);
+        for (int64_t v0 = 0; v0 < vn; v0 += q4a_lora_blk) {
+            const int64_t blk = std::min<int64_t>(q4a_lora_blk, vn - v0);
+            q4_wdesc      wb{};
+            wb.data      = reinterpret_cast<const uint8_t *>(f.lora_b + (size_t) v0 * (size_t) r);
+            wb.type      = q4::T_F32;
+            wb.row_bytes = q4::row_bytes(q4::T_F32, r);
+            wb.n_in      = (int32_t) r;
+            wb.n_out     = (int32_t) blk;
+            mm(wb, tmp, r, st.n_out, scr, blk);
+            elem(q4_elem_add, f.logits + v0, ldy_out, scr, blk, f.logits + v0, ldy_out, st.n_out, blk);
+        }
     }
 
     void run_tail() {
@@ -2797,6 +2830,7 @@ std::vector<uint64_t> q4_dev_forward_bufs(const q4::hparams & hp, int32_t T_cap,
     set(B_HIN, mtp ? T * d.D : 1);
     set(B_CAT, mtp ? T * 2 * d.D : 1);
     set(B_HD, mtp ? 2 * d.D : 1);
+    set(B_LORA, T * ((int64_t) q4a_lora_blk + q4a_lora_rank_cap));
     return n;
 }
 
@@ -2836,7 +2870,7 @@ uint64_t forward_arena_layout(const q4::hparams & hp, int32_t T_cap, int64_t n_c
     // 2. Disjoint sub-block groups overlay the same arena starting at `base`:
     //    - B_GATE starts at `base` for both HC and Attention (no overlap with B_XN/B_LO, B_HIN/B_CAT, or B_QF..B_PART).
     uint64_t g_hc = base;
-    for (int idx : {B_GATE, B_XN, B_LO}) {
+    for (int idx : {B_GATE, B_XN, B_LO, B_LORA}) {
         place(g_hc, idx);
     }
     //    - MTP tail buffers (B_HIN lives across head hc_mix using B_GATE; B_CAT only during eh_proj before MTP layers).

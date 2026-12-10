@@ -244,6 +244,12 @@ and `/health`.
   `--ablation off` skips it), loaded and off by default, projected on the CPU, CUDA, HIP and SYCL backends
   ([SETTINGS.md](SETTINGS.md#refusal-ablation-per-request-ablate)). A request without it gets the same tokens as
   with no direction file loaded.
+- **LoRA** (`"lora": true` on a request, or `MAYA_QWEN4_LORA=on`): a rank-37 adapter on the output head
+  (LPFchan's `Qwen4-35B-A3B-Multilingual-Fix-LoRA`, the multilingual fix; v1 reads adapters that touch
+  `output.weight` only), applied beside the output projection on the CPU and CUDA/HIP/SYCL backends, composable
+  with the refusal direction. No setup downloads the adapter: the file is placed in the models mount by hand and
+  the entrypoint pins its sha256
+  ([SETTINGS.md](SETTINGS.md#lora-per-request-lora-qwen4)). A request without it gets the stock model.
 - The **loop guard** is on by default, as for every model; one answer at a time; audio is refused with a 400 ("audio
   is not supported for Qwen4"), and pictures until the vision file reaches the engine.
 

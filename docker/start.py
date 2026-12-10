@@ -27,6 +27,7 @@ be stopped (the engine then saves its state and exits cleanly). This script runs
 it stays up until the tree is gone, so the engine finishes saving its state instead of
 being SIGKILLed mid-save.
 """
+import hashlib
 import json
 import os
 import re
@@ -111,6 +112,12 @@ DEFAULTS = {
     "MAYA_QWEN4_ABLATE": "off",            # "on": the refusal direction the setup downloaded projects out of
                                            # the streams for every request (per-request ablate: true/false
                                            # still overrides); "off": the stock model
+    "MAYA_QWEN4_LORA": "off",              # "on": the lora adapter placed at
+                                           # <models>/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA/
+                                           # qwen4-35b-a3b-multilingual-fix.gguf runs on the output head for every
+                                           # request (per-request lora: true/false still overrides); "off": the
+                                           # stock model. No setup downloads it - the file is placed by hand, and
+                                           # its sha256 must match the pin below
     "MAYA_QWEN4_VISION": "F16",            # the vision projector's file, mmproj-<TYPE>.gguf at the model tree's
                                            # root: "F16" (the setup's default), "F32" (twice the RAM, ~1.8 GB, the
                                            # sharper one) or "BF16"; MAYA_VISION=no still reads text only
@@ -288,6 +295,9 @@ def manage_qwen4(cfg: str) -> None:
     pinned on or off by MAYA_QWEN4_ABLATE like MAYA_ABLATE pins GLM's). idle_unload_s is the
     inactivity timeout after which the model unloads itself (MAYA_IDLE_UNLOAD_S)."""
     q4_root = "/models/unsloth/Qwen4-35B-A3B-GGUF"
+    # the lora adapter MAYA_QWEN4_LORA=on pins: v3.2 of LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA, placed in
+    # the models mount by hand (no setup downloads it). A file of another version fails the entrypoint.
+    lora_sha256 = "b126f7b39ce909caab34ba9ab9eb5eb5d69d360bbd56f5367326f49e48979554"
     quant = "UD-Q5_K_XL"    # the quant folder of the GGUF tree that runs (the one on this machine)
     quant_dir = os.path.join(q4_root, quant)
     if not os.path.isdir(quant_dir):
@@ -414,6 +424,39 @@ def manage_qwen4(cfg: str) -> None:
         args = set_flag(args, "--ablate-default", "off")
         c["ablate"] = {"file": vec, "model": "Qwen4-35B-A3B", "default": True}
         say(f"[entrypoint] Qwen4 ablation on: {vec}")
+    # the lora adapter, pinned like the refusal direction above: "on" makes it the page default, so
+    # every request that leaves `lora` out takes it (the server sends the engine lora=1; a request's
+    # lora: false sends nothing and the engine's --lora-default off keeps the stock model - the
+    # server never sends lora=0, so the engine default stays off). The file is not downloaded by
+    # any setup: it is placed in the models mount by hand, and "on" checks its sha256 against the pin
+    for k in ("--lora", "--lora-default"):
+        args = set_flag(args, k)
+    c.pop("lora", None)
+    l = env["MAYA_QWEN4_LORA"].strip()
+    if l and l.lower() not in ("off", "no", "0", "false"):
+        ada = l
+        if l.lower() in ("on", "yes", "1", "true"):
+            ada = os.path.join(os.path.dirname(os.path.dirname(q4_root)), "LPFchan",
+                               "Qwen4-35B-A3B-Multilingual-Fix-LoRA", "qwen4-35b-a3b-multilingual-fix.gguf")
+            if not os.path.isfile(ada):
+                sys.exit(f"[entrypoint] MAYA_QWEN4_LORA=on, but {ada} is not there - place the adapter file in "
+                         "the models mount by hand (LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA), or set "
+                         "MAYA_QWEN4_LORA=off; the engine would run the stock model silently")
+            digest = hashlib.sha256()
+            with open(ada, "rb") as f:
+                for piece in iter(lambda: f.read(1 << 20), b""):
+                    digest.update(piece)
+            if digest.hexdigest() != lora_sha256:
+                sys.exit(f"[entrypoint] MAYA_QWEN4_LORA=on, but {ada}'s sha256 is {digest.hexdigest()}, not the "
+                         f"pinned {lora_sha256} - the adapter is another version: check it and update the pin in "
+                         "docker/start.py, or set MAYA_QWEN4_LORA=off")
+        elif not os.path.isfile(ada):
+            sys.exit(f"[entrypoint] MAYA_QWEN4_LORA={l}: {ada} is not there - the engine would run the stock "
+                     "model silently")
+        args = set_flag(args, "--lora", ada)
+        args = set_flag(args, "--lora-default", "off")
+        c["lora"] = {"file": ada, "model": "Qwen4-35B-A3B", "default": True}
+        say(f"[entrypoint] Qwen4 lora on: {ada}")
     c["args"] = args
     with open(cfg, "w") as f:
         json.dump(c, f, indent=1)

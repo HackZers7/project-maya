@@ -430,6 +430,8 @@ struct ref_engine::impl {
 
     // residual steering (set_steer): [0] the control vector, [1] the refusal direction; empty until set
     steer_table steer[2];
+    // lora adapter on the output head (set_lora): rank 0 until set; the MTP block's head never takes it
+    lora_table lora_tab;
 
     // forced QSA selection (set_qsa_select)
     ref_qsa_fn qsa_fn;
@@ -467,9 +469,10 @@ struct ref_engine::impl {
 
     void ple_rows(const block_mem & mem, const ubatch & ub, std::vector<int32_t> & idx) const;
     void head(const float * res_rows, int64_t n_out, const vecf & w_norm, const wmat & w_down, const wmat & w_up,
-              const wmat & w_out, int il, float * logits);
+              const wmat & w_out, int il, float * logits, bool lora_on);
 
-    void trunk_ubatch(seq_state & st, const ubatch & ub, float * logits, vecf * h_rows, bool cvec, bool ablate);
+    void trunk_ubatch(seq_state & st, const ubatch & ub, float * logits, vecf * h_rows, bool cvec, bool ablate,
+                      bool lora);
     void mtp_ubatch(seq_state & st, const ubatch & ub, const float * h_in, float * logits, float * h_out);
 
     void truncate_mem(block_mem & mem, int64_t n_keep) const;
@@ -2071,10 +2074,13 @@ void ref_engine::impl::ffn_layer(int il, const ubatch & ub, const float * cur, i
 // output head: the final stream mixer is the output norm, then the output projection
 
 void ref_engine::impl::head(const float * res_rows, int64_t n_out, const vecf & w_norm, const wmat & w_down,
-                            const wmat & w_up, const wmat & w_out, int il, float * logits) {
+                            const wmat & w_up, const wmat & w_out, int il, float * logits, bool lora_on) {
     vecf mixed((size_t) (n_out * n_embd));
     hc_mix(res_rows, n_out, w_norm, w_down, w_up, wmat{}, wmat{}, il, "result_norm", -1, mixed.data(), nullptr);
     matmul(w_out, mixed.data(), n_embd, n_out, logits, n_vocab);
+    if (lora_on && lora_tab.rank > 0) {
+        lora_head_rows(lora_tab, mixed.data(), n_embd, n_out, logits, n_vocab);
+    }
     dump("result_output", -1, logits, n_vocab, n_out);
 }
 
@@ -2082,7 +2088,7 @@ void ref_engine::impl::head(const float * res_rows, int64_t n_out, const vecf & 
 // one micro-batch of the trunk (llama_model_qwen4exp::graph)
 
 void ref_engine::impl::trunk_ubatch(seq_state & st, const ubatch & ub, float * logits, vecf * h_rows,
-                                    bool cvec, bool ablate) {
+                                    bool cvec, bool ablate, bool lora) {
     const int64_t T  = ub.T;
     const int64_t n0 = (int64_t) st.trunk.cells.size();
     const bool    do_cvec = cvec && steer[0].n_embd == (int32_t) n_embd;
@@ -2242,7 +2248,7 @@ void ref_engine::impl::trunk_ubatch(seq_state & st, const ubatch & ub, float * l
         }
         {
             cpu::prof::scope pf(cpu::prof::f_head);
-            head(rows.data(), n_out, head_norm, head_down, head_up, output, -1, logits);
+            head(rows.data(), n_out, head_norm, head_down, head_up, output, -1, logits, lora);
         }
     }
     cpu::prof::report(T == 1 ? "decode" : "prompt", T, cpu::prof::on() ? cpu::prof::now() - t_pass : 0.0);
@@ -2359,7 +2365,7 @@ void ref_engine::impl::mtp_ubatch(seq_state & st, const ubatch & ub, const float
         if (h_out) {
             std::copy(rows.begin(), rows.end(), h_out);
         }
-        head(rows.data(), n_out, L.head_norm, L.head_down, L.head_up, mtp_output, il, logits);
+        head(rows.data(), n_out, L.head_norm, L.head_down, L.head_up, mtp_output, il, logits, false);
     }
 }
 
@@ -2703,7 +2709,7 @@ void ref_engine::seq_cut_load(int32_t seq, const void * data, size_t n_bytes) {
     }
 }
 
-void ref_engine::forward(const std::vector<ref_span> & spans, ref_output * out, bool cvec, bool ablate) {
+void ref_engine::forward(const std::vector<ref_span> & spans, ref_output * out, bool cvec, bool ablate, bool lora) {
     impl & P = *p_;
 
     // input checks, before any state changes: positions are followed across the spans of a sequence
@@ -2831,7 +2837,7 @@ void ref_engine::forward(const std::vector<ref_span> & spans, ref_output * out, 
             if (P.mtp_ok) {
                 pending = st.last_h;
             }
-            P.trunk_ubatch(st, ub, logits.data(), P.mtp_ok ? &h_rows : nullptr, cvec, ablate);
+            P.trunk_ubatch(st, ub, logits.data(), P.mtp_ok ? &h_rows : nullptr, cvec, ablate, lora);
             if (out && !logits.empty()) {
                 auto & dst = out->logits[si];
                 dst.insert(dst.end(), logits.begin(), logits.end());
@@ -2871,15 +2877,32 @@ void ref_engine::clear_steer(steer_kind kind) { p_->steer[(int) kind] = steer_ta
 
 bool ref_engine::has_steer(steer_kind kind) const { return p_->steer[(int) kind].n_embd > 0; }
 
+void ref_engine::set_lora(const lora_table & t) {
+    impl & P = *p_;
+    if (t.rank <= 0 || t.n_embd != (int32_t) P.n_embd || t.n_vocab != (int32_t) P.n_vocab) {
+        throw error("lora: a table of rank " + std::to_string(t.rank) + ", hidden " + std::to_string(t.n_embd) +
+                    ", vocab " + std::to_string(t.n_vocab) + "; the model's output head is hidden " +
+                    std::to_string((long long) P.n_embd) + ", vocab " + std::to_string((long long) P.n_vocab));
+    }
+    if ((int64_t) t.a.size() < (int64_t) t.rank * P.n_embd || (int64_t) t.b.size() < (int64_t) P.n_vocab * t.rank) {
+        throw error("lora: the table's a/b rows are shorter than its rank and the model's sizes");
+    }
+    P.lora_tab = t;
+}
+
+void ref_engine::clear_lora() { p_->lora_tab = lora_table(); }
+
+bool ref_engine::has_lora() const { return p_->lora_tab.rank > 0; }
+
 std::vector<float> ref_engine::forward_tokens(int32_t seq, const std::vector<int32_t> & tokens, ref_logits logits,
-                                             bool cvec, bool ablate) {
+                                             bool cvec, bool ablate, bool lora) {
     ref_span sp;
     sp.seq    = seq;
     sp.n      = (int64_t) tokens.size();
     sp.tokens = tokens.data();
     sp.logits = logits;
     ref_output out;
-    forward({sp}, &out, cvec, ablate);
+    forward({sp}, &out, cvec, ablate, lora);
     return std::move(out.logits[0]);
 }
 
