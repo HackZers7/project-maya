@@ -44,6 +44,7 @@ struct ids_run_options {
     std::string dump_logits;
     bool                 cvec   = false;  // the run is steered with the backend's control vector (--control-vector*)
     bool                 ablate = false;  // ... and/or with its refusal direction projected out (--ablate)
+    bool                 lora   = false;  // ... and/or its output head adapted (--lora)
 };
 
 struct ids_run_result {

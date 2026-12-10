@@ -2461,6 +2461,36 @@
     "branch:serve/server.py:maya_parts.make_vision"
    ],
    "status": "n/a: the local deployment's server features - the whole server shares them, nothing of the maya-qwen4moe engine itself"
+  },
+  {
+   "id": "lora-adapter",
+   "feature": "Runtime LoRA adapter on the output head (--lora FILE, --lora-default on|off; per-request GEN lora=1|0 and the lora request field; the server's lora_args / lora_choice and the container's MAYA_QWEN4_LORA)",
+   "covers": [
+    "setting:lora",
+    "setting:--lora-default",
+    "setting:MAYA_QWEN4_LORA",
+    "branch:serve/models.py:lora_args",
+    "branch:serve/models.py:lora_choice",
+    "branch:serve/models.py:choices"
+   ],
+   "status": "done",
+   "qwen4moe": [
+    "--lora",
+    "--lora-default",
+    "gen:lora",
+    "key:lora_default"
+   ],
+   "test": [
+    "tests/qwen4moe/test_lora.cpp",
+    "serve/test_qwen4moe_models.py",
+    "serve/test_models.py"
+   ],
+   "cuda": "the adapter multiplies the head's mixed rows by A and adds B's rows after the output projection (q4_dev_lora_head, q4_dev_forward.cpp), on the device that owns the head",
+   "hip": "the same kernels as CUDA (gpu/q4g_backend.cu)",
+   "sycl": "the same forward path (sycl/q4s_backend.cpp)",
+   "os": "Linux and Windows; MAYA_QWEN4_LORA places the pinned adapter in the Docker container",
+   "tested_on": "the unit test on CPU (q4_test_lora) and CUDA on an RTX 5090 (sm_120) and an RTX 3090 + RTX 5090 layer split (UD-Q5_K_XL, the rank-37 LPFchan adapter)",
+   "note": "the MTP drafter never applies the adapter; without --lora or with lora=0 the head runs unchanged; a FITQ model's split-plane, row-sharded or bit-plane output head takes no adapter (--lora fails the start)"
   }
  ]
 }

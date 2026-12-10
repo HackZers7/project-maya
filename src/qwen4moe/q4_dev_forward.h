@@ -203,6 +203,15 @@ struct q4_fwd_lane {
     }
 };
 
+// The lora epilogue's constants (q4_lora.h; set_lora): the B correction runs in vocab blocks over the B_LORA scratch
+// (corr [rows][q4a_lora_blk] at its start, tmp [rows][rank] after it, rows = min(T, q4a_lora_rows) for a step of T
+// inputs - the first q4_dev_forward_bufs(T) floats of the buffer, as of every other one, since the rest may hold a
+// lent expert), and an adapter of rank above q4a_lora_rank_cap is refused on this backend. The head serves at most
+// q4a_lora_rows out rows (q4_dev_backend.cpp's out_cap_), whatever T a prompt chunk has.
+constexpr int32_t q4a_lora_blk      = 16384;
+constexpr int32_t q4a_lora_rank_cap = 1024;
+constexpr int32_t q4a_lora_rows     = 64;
+
 struct q4_fwd {
     q4_dev_ops *            ops = nullptr;
     q4_dev_fb *             fb  = nullptr;
@@ -272,6 +281,15 @@ struct q4_fwd {
     std::vector<float *> tap_rows;
     // optional hook invoked right before the PLE layer runs (overlaps host PLE decode + H2D with earlier layers)
     std::function<void()> before_ple;
+    // lora adapter on the output head (set_lora; q4_lora.h): with `lora_on` the head's logits rows become
+    // logits += lora_b @ (lora_a @ x) after the output projection (q4_dev_lora_head: a plain-mm pair over the f32
+    // pair plus an elem add, in vocab blocks over the B_LORA scratch). The strength is folded into lora_a on
+    // upload; lora_b is the output head's rows [n_vocab][rank]. The MTP block (a drafter) never takes it, as with
+    // steering.
+    bool          lora_on   = false;
+    const float * lora_a    = nullptr;  // device [rank][E], the epilogue strength folded in
+    const float * lora_b    = nullptr;  // device [n_vocab][rank]
+    int32_t       lora_rank = 0;
 };
 
 // The scratch the forward needs, in floats per buffer, for a step of up to T_cap inputs (q4_dev_backend.cpp
@@ -327,3 +345,11 @@ void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float *
 
 // The device scratch of q4_dev_mtp_step's two h rows (D floats each; nullptr without f.mtp).
 float * q4_dev_mtp_h(q4_fwd & f, int which);
+
+// The lora epilogue (q4_lora.h; q4_fwd::lora_on) over n_out logits rows a device's output head wrote: for each row
+// t, with x its head input (the mixed hidden state, [n_out][ldx], the first n_embd values of a row),
+// logits[t][0 .. vn) += lora_b[v] . (lora_a . x[t]) - two plain f32 products and an elementwise add in vocab blocks
+// over the B_LORA scratch, so nothing is allocated and a captured step replays it. T is the step's input count
+// (the scratch is laid out by it). A no-op without a loaded adapter (lora_a / lora_b null or rank 0).
+void q4_dev_lora_head(q4_fwd & f, const float * x, int64_t ldx, float * logits, int64_t ldy, int64_t n_out,
+                      int64_t T, int64_t vn);

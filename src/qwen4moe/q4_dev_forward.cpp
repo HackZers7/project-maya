@@ -44,6 +44,7 @@ enum : int {
     B_RL, B_XS, B_GU, B_ACT, B_DOWN, B_SHGU, B_SHACT, B_SH, B_SG,               // MoE (B_XS, B_GU unused)
     B_PKEY, B_PVAL, B_PKEYN, B_PQ, B_PGATE, B_PGATED, B_PNORM,                  // PLE
     B_HIN, B_CAT, B_HD,                                                         // MTP: h rows, [e; h], draft h
+    B_LORA,                                                                     // the lora epilogue's blocks
     B_N
 };
 
@@ -1239,6 +1240,9 @@ struct runner {
                         }
                     } amg(f.fb, (st.flags & q4_step_argmax) != 0);
                     mmc(q4fast_head, V.output, hc_dst, d.E, st.n_out, f.logits, hp.n_vocab);
+                    if (f.lora_on) {  // (the adapter's correction goes into the rows before anything reads them)
+                        q4_dev_lora_head(f, hc_dst, d.E, f.logits, hp.n_vocab, st.n_out, T, hp.n_vocab);
+                    }
                 }
             }
         }
@@ -1497,6 +1501,9 @@ struct runner {
                             }
                         } amg(f.fb, (st.flags & q4_step_argmax) != 0);
                         mmc(q4fast_head, V.output, hc_dst, d.E, st.n_out, f.logits, hp.n_vocab);
+                        if (f.lora_on) {  // (the adapter's correction goes into the rows before anything reads them)
+                            q4_dev_lora_head(f, hc_dst, d.E, f.logits, hp.n_vocab, st.n_out, T, hp.n_vocab);
+                        }
                     }
                 }
             }
@@ -1760,6 +1767,7 @@ std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, in
     set(B_HIN, mtp ? T * d.D : 1);
     set(B_CAT, mtp ? T * 2 * d.D : 1);
     set(B_HD, mtp ? 2 * d.D : 1);
+    set(B_LORA, std::min<int64_t>(T, q4a_lora_rows) * ((int64_t) q4a_lora_blk + q4a_lora_rank_cap));
     return n;
 }
 
@@ -1769,6 +1777,66 @@ std::vector<int> q4_dev_forward_kept_bufs() {
 
 float * q4_dev_forward_res(q4_fwd & f) {
     return f.buf.size() > (size_t) B_RES ? f.buf[(size_t) B_RES] : nullptr;
+}
+
+void q4_dev_lora_head(q4_fwd & f, const float * x, int64_t ldx, float * logits, int64_t ldy, int64_t n_out,
+                      int64_t T, int64_t vn) {
+    if (!f.lora_on || f.lora_a == nullptr || f.lora_b == nullptr || f.lora_rank <= 0 || n_out <= 0 || vn <= 0) {
+        return;
+    }
+    const int64_t rows = std::min<int64_t>(T, q4a_lora_rows);
+    if (n_out > rows || (size_t) B_LORA >= f.buf.size()) {
+        throw error("GPU backend: the lora epilogue has more out rows than its scratch holds");
+    }
+    const int64_t r   = f.lora_rank;
+    const int64_t E   = f.m->hp().n_embd;
+    float *       scr = f.buf[(size_t) B_LORA];
+    float *       tmp = scr + rows * q4a_lora_blk;
+    // a plain f32 product of the canonical GEMV / GEMM (no weight class, no fast path): nothing is allocated, so a
+    // captured step replays it; the op count is fixed while lora_on is on (the block loop's trip count does not
+    // depend on the step's T)
+    const auto product = [&](const q4_wdesc & w, const float * in, int64_t ldin, float * out, int64_t ldout) {
+        f.fb->set_fast_class(0);
+        f.fb->set_fast(false);
+        q4a_mm a{};
+        a.w   = w;
+        a.x   = in;
+        a.ldx = (int32_t) ldin;
+        a.y   = out;
+        a.ldy = (int32_t) ldout;
+        a.T   = (int32_t) n_out;
+        f.ops->mm(f.L, a);
+    };
+    // tmp[t][k] = lora_a[k] . x[t]: the adapter's A rows over the head's mixed rows
+    q4_wdesc wa{};
+    wa.data      = reinterpret_cast<const uint8_t *>(f.lora_a);
+    wa.type      = q4::T_F32;
+    wa.row_bytes = q4::row_bytes(q4::T_F32, E);
+    wa.n_in      = (int32_t) E;
+    wa.n_out     = (int32_t) r;
+    product(wa, x, ldx, tmp, r);
+    // per vocab block scr[t][v] = lora_b[v0 + v] . tmp[t], then logits[t][v0 + v] += scr[t][v]
+    for (int64_t v0 = 0; v0 < vn; v0 += q4a_lora_blk) {
+        const int64_t blk = std::min<int64_t>(q4a_lora_blk, vn - v0);
+        q4_wdesc      wb{};
+        wb.data      = reinterpret_cast<const uint8_t *>(f.lora_b + (size_t) v0 * (size_t) r);
+        wb.type      = q4::T_F32;
+        wb.row_bytes = q4::row_bytes(q4::T_F32, r);
+        wb.n_in      = (int32_t) r;
+        wb.n_out     = (int32_t) blk;
+        product(wb, tmp, r, scr, blk);
+        q4a_elem e{};
+        e.op   = q4_elem_add;
+        e.a    = logits + v0;
+        e.lda  = (int32_t) ldy;
+        e.b    = scr;
+        e.ldb  = (int32_t) blk;
+        e.y    = logits + v0;
+        e.ldy  = (int32_t) ldy;
+        e.rows = (int32_t) n_out;
+        e.n    = (int32_t) blk;
+        f.ops->elem(f.L, e);
+    }
 }
 
 int64_t q4_dev_forward_ints(const q4::model & m, int32_t T_cap, int64_t n_ctx) {

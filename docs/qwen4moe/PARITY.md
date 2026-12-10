@@ -19,10 +19,10 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 
 - hy4: 50 flags here, 48 in the plan.
 - distinct flags: 266 here, 264 in the plan.
-- docs/SETTINGS.md: 768 rows of its setting tables name a setting (ds4 229, hy4 127, ik2 80, ling 1, maya 232, mm3 45, shared 54); 1 more names none and is not an item (`Models page: Refusal ablation`). 660 of the rows name an environment variable, 94 a flag (both: 3), 17 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (660).
-- Branches on a family, an engine_kind or an engine's program name: maya.py 144, serve/server.py 21, serve/models.py 52.
+- docs/SETTINGS.md: 771 rows of its setting tables name a setting (ds4 229, hy4 127, ik2 80, ling 1, maya 233, mm3 45, shared 56); 1 more names none and is not an item (`Models page: Refusal ablation`). 661 of the rows name an environment variable, 95 a flag (both: 3), 18 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (661).
+- Branches on a family, an engine_kind or an engine's program name: maya.py 144, serve/server.py 21, serve/models.py 56.
 
-Rows: 116 (done 32, partial 23, planned 35, open 2, n/a 24).
+Rows: 117 (done 33, partial 23, planned 35, open 2, n/a 24).
 
 ## 2. The rows
 
@@ -89,6 +89,7 @@ Rows: 116 (done 32, partial 23, planned 35, open 2, n/a 24).
 | `logit-bias` | logit_bias per request (also how the server's ignore_eos works); INFO logit_bias | maya, ds4 | done | `gen:logit_bias`, `key:logit_bias` | `tests/qwen4moe/test_sampler.cpp`, `tests/qwen4moe/test_serve.cpp`, `serve/test_qwen4moe_contract.py` | CPU sampler; the GPU sampler: 4.5 | CPU sampler; the GPU sampler: 4.5 | CPU sampler; the GPU sampler: 4.5 / 4.7 | Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9) |
 | `logprobs` | Log-probabilities: LP lines with up to N alternatives (GEN logprobs; INFO logprobs) | ds4 | done | `gen:logprobs`, `key:logprobs` | `tests/qwen4moe/test_sampler.cpp`, `tests/qwen4moe/test_serve.cpp` | CPU sampler; the GPU sampler: 4.5 | CPU sampler; the GPU sampler: 4.5 | CPU sampler; the GPU sampler: 4.5 / 4.7 | Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9) |
 | `lookup-drafting` | Prompt-lookup / suffix n-gram drafting (--suffix-draft, ling --lookup / --lookahead); INFO lookup | maya, ds4, mm3, ik2, ling | partial: prompt-lookup drafting (--drafting lookup or mtp+lookup; GEN suffix_draft, lookup_trust; INFO lookup; DP lk_*) on the CPU reference, the same greedy tokens as without drafts (test_draft.cpp); the GPU backends: 3A in 4.1-4.7 | `key:lookup`, `gen:suffix_draft`, `gen:lookup_trust` | `tests/qwen4moe/test_draft.cpp` | CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6) | CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6) | CPU reference only: the SYCL backend drafts nothing yet (backend::draft, 4.7) | Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9) |
+| `lora-adapter` | Runtime LoRA adapter on the output head (--lora FILE, --lora-default on\|off; per-request GEN lora=1\|0 and the lora request field; the server's lora_args / lora_choice and the container's MAYA_QWEN4_LORA) | maya | done | `--lora`, `--lora-default`, `gen:lora`, `key:lora_default` | `tests/qwen4moe/test_lora.cpp`, `serve/test_qwen4moe_models.py`, `serve/test_models.py` | the adapter multiplies the head's mixed rows by A and adds B's rows after the output projection (q4_dev_lora_head, q4_dev_forward.cpp), on the device that owns the head | the same kernels as CUDA (gpu/q4g_backend.cu) | the same forward path (sycl/q4s_backend.cpp) | Linux and Windows; MAYA_QWEN4_LORA places the pinned adapter in the Docker container | the unit test on CPU (q4_test_lora) and CUDA on an RTX 5090 (sm_120) and an RTX 3090 + RTX 5090 layer split (UD-Q5_K_XL, the rank-37 LPFchan adapter) |
 | `max-context` | The positions one conversation holds (--max-context, also --ctx); INFO context / ctx | maya, ds4, mm3, hy4, ik2, ling | done | `--max-context`, `--ctx`, `key:context` | `tests/qwen4moe/test_serve.cpp`, `serve/test_qwen4moe_contract.py` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
 | `maya-internals` | The maya binary's own switches (GLM-5.3 and Qwen3.8 paths): kernels, launches, lanes, prefill paths, I/O, traces | maya | n/a: maya's own kernel, launch, lane and I/O switches (A/B arms, traces, fusions); maya-qwen4moe's kernels are its own (4.1-4.5) and take their own MAYA_Q4_* switches | - | - | - | - | - | - | - |
 | `maya-measure` | maya's measurement and A/B switches (--stage-timing, --graph-only, --gpu-only-full, --gpu-stages, --stats, --no-capture, --no-token-graph, --shared-late, --keep-canonical ...) | maya | n/a: one engine's measurement and A/B switches (maya's Qwen3.8 path); maya-qwen4moe's own come with its kernels (Step 4) and its bench (8.3) | - | - | - | - | - | - | - |
@@ -572,6 +573,13 @@ Prompt-lookup / suffix n-gram drafting (--suffix-draft, ling --lookup / --lookah
 - INFO / STAT keys: `lookup` (maya, ik2)
 - GEN keys: `lookup` (ling)
 - docs/SETTINGS.md: 6 rows: `--suffix-draft`, `--suffix-draft`, `MAYA_DS4_LOOKUP_TRUST`, `MAYA_GLM_NGRAM_DRAFT`, `MAYA_MM3_LOOKUP_TRUST`, `ngram`
+
+### lora-adapter
+
+Runtime LoRA adapter on the output head (--lora FILE, --lora-default on\|off; per-request GEN lora=1\|0 and the lora request field; the server's lora_args / lora_choice and the container's MAYA_QWEN4_LORA) - the MTP drafter never applies the adapter; without --lora or with lora=0 the head runs unchanged; a FITQ model's split-plane, row-sharded or bit-plane output head takes no adapter (--lora fails the start)
+
+- docs/SETTINGS.md: 3 rows: `--lora-default`, `MAYA_QWEN4_LORA`, `lora`
+- Branches: 4 in `serve/models.py:choices`, `serve/models.py:lora_args`, `serve/models.py:lora_choice`
 
 ### max-context
 
@@ -1932,6 +1940,14 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `ablate` | shared | ablation |
 | `--ablate-default` | shared | ablation |
 
+#### LoRA per request (`lora`, Qwen4)
+
+| Setting | Engine | Row |
+| --- | --- | --- |
+| `lora` | shared | lora-adapter |
+| `--lora-default` | shared | lora-adapter |
+| `MAYA_QWEN4_LORA` | maya | lora-adapter |
+
 #### Model load options per request (`load-options`)
 
 | Setting | Engine | Row |
@@ -2646,10 +2662,14 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `serve/models.py` | `pack_of` | `not p and family(cfg) in ("ik2", "ling", "qwen4moe") and own_gguf and cfg.get("tokenizer") [family]` | ik2, ling, qwen4moe | models-family |
 | `serve/models.py` | `trained_context_of` | `family(cfg) in ("ling", "qwen4moe") and any(f in args[:-1] for f in ("--gguf", "--model", "-m")) [family]` | ling, qwen4moe | models-family |
 | `serve/models.py` | `context_range` | `CONTEXT_TESTED.get(engine_kind, CONTEXT_TESTED_DEFAULT) [lookup]` | - | models-family |
+| `serve/models.py` | `lora_choice` | `fam not in LORA_FAMILIES or (fam == "qwen4moe" and (cfg.get("backend") or "cuda") not in QWEN4MOE_LORA_BACKENDS) [family]` | qwen4moe | lora-adapter |
+| `serve/models.py` | `lora_choice` | `fam == "qwen4moe" [family]` | qwen4moe | lora-adapter |
+| `serve/models.py` | `lora_args` | `p is None or family(cfg) not in LORA_FAMILIES or ( family(cfg) == "qwen4moe" and (cfg.get("backend") or "cuda") not in QWEN4MOE_LORA_BACKENDS) [family]` | qwen4moe | lora-adapter |
 | `serve/models.py` | `ablate_choice` | `fam not in ABLATE_FAMILIES or (fam == "glm" and cfg.get("backend") == "metal") or ( fam == "qwen4moe" and (cfg.get("backend") or "cuda") not in QWEN4MOE_ABLATE_BACKENDS) [family]` | ds4, ik2, maya, mm3, qwen4moe | ablation |
 | `serve/models.py` | `ablate_choice` | `fam == "qwen4moe" [family]` | qwen4moe | ablation |
 | `serve/models.py` | `ablate_choice` | `fam == "minimax" and (_int(flag(cfg.get("args") or [], "--tp"), 0) or 0) > 0 [family]` | mm3 | ablation |
 | `serve/models.py` | `ablate_args` | `p is None or family(cfg) not in ABLATE_FAMILIES or (family(cfg) == "glm" and cfg.get("backend") == "metal") or ( family(cfg) == "qwen4moe" and (cfg.get("backend") or "cuda") not in QWEN4MOE_ABLATE_... [family]` | ds4, ik2, maya, mm3, qwen4moe | ablation |
+| `serve/models.py` | `choices` | `family(cfg) in LORA_FAMILIES [family]` | qwen4moe | lora-adapter |
 | `serve/models.py` | `_choices` | `family(cfg) == "minimax" [family]` | mm3 | models-family |
 | `serve/models.py` | `_choices` | `family(cfg) == "deepseek" [family]` | ds4 | models-family |
 | `serve/models.py` | `_choices` | `family(cfg) == "hy4" [family]` | hy4 | models-family |
@@ -2699,9 +2719,9 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 
 What `src/qwen4moe` has now, found with the same patterns (a `done` row's names are looked up the same way).
 
-- Flags (77): `--ablate`, `--ablate-default`, `--ablate-layer`, `--ablate-scale`, `--backend`, `--backends`, `--bench-lane`, `--cal-file`, `--check-file`, `--chunks`, `--control-vector`, `--control-vector-layer-range`, `--control-vector-scaled`, `--cpu-threads`, `--ctx`, `--cvec-dir`, `--cvec-mode`, `--dflash`, `--draft-ids`, `--drafting`, `--dump-image`, `--dump-logits`, `--encode-image`, `--eos`, `--expert-cache`, `--gguf`, `--gpus`, `--greedy`, `--headers-only`, `--help`, `--ids`, `--ignore-cal`, `--info`, `--kld`, `--kld-save`, `--kld-topk`, `--kv`, `--kv-resident`, `--kv-streaming`, `--layer-split`, `--licence`, `--license`, `--manifest`, `--max-context`, `--min-p`, `--mmproj`, `--model`, `--mtp`, `--n-predict`, `--no-stop`, `--parallel`, `--parts`, `--parts-check`, `--ple`, `--ppl`, `--prefill`, `--prefill-chunk`, `--print-text`, `--profile`, `--prompt-cache`, `--prompt-ids`, `--recalibrate`, `--repeatable`, `--reserve-gb`, `--sampler-test`, `--seed`, `--serve`, `--shard`, `--size`, `--spec-min-p`, `--temperature`, `--template`, `--tokens`, `--top-k`, `--top-p`, `--version`, `--vram-reserve-mib`
-- INFO / STAT keys (38): `ablate`, `ablate_default`, `arch`, `backend`, `context`, `cpu_threads`, `cvec`, `draft_ms`, `draft_rounds`, `engine`, `engine_kind`, `eos`, `expert_slots`, `experts`, `image_end`, `image_start`, `image_token`, `kv`, `kv_cap`, `logit_bias`, `logprobs`, `lookup`, `ms_tok`, `mtp`, `path`, `ram_slots`, `spec`, `spec_min_p`, `starts`, `think_soft`, `tok_s`, `verify_ms`, `vision`, `vision_max_pixels`, `vision_merge`, `vision_min_pixels`, `vision_patch`, `watchdog_s`
-- GEN keys (37): `ablate`, `backend`, `cold`, `cvec`, `engine`, `host`, `logit_bias`, `logprobs`, `lookup_trust`, `marks`, `min_p`, `model`, `penalty_freq`, `penalty_last_n`, `penalty_present`, `penalty_repeat`, `seed`, `shared`, `spec`, `spec_cum`, `spec_min_p`, `spec_mtp`, `spec_n_min`, `starts`, `stop_ids`, `suffix_draft`, `tail`, `temperature`, `think_budget`, `think_dig`, `think_end`, `think_end_also`, `think_soft`, `think_stop`, `think_weak`, `top_k`, `top_p`
+- Flags (79): `--ablate`, `--ablate-default`, `--ablate-layer`, `--ablate-scale`, `--backend`, `--backends`, `--bench-lane`, `--cal-file`, `--check-file`, `--chunks`, `--control-vector`, `--control-vector-layer-range`, `--control-vector-scaled`, `--cpu-threads`, `--ctx`, `--cvec-dir`, `--cvec-mode`, `--dflash`, `--draft-ids`, `--drafting`, `--dump-image`, `--dump-logits`, `--encode-image`, `--eos`, `--expert-cache`, `--gguf`, `--gpus`, `--greedy`, `--headers-only`, `--help`, `--ids`, `--ignore-cal`, `--info`, `--kld`, `--kld-save`, `--kld-topk`, `--kv`, `--kv-resident`, `--kv-streaming`, `--layer-split`, `--licence`, `--license`, `--lora`, `--lora-default`, `--manifest`, `--max-context`, `--min-p`, `--mmproj`, `--model`, `--mtp`, `--n-predict`, `--no-stop`, `--parallel`, `--parts`, `--parts-check`, `--ple`, `--ppl`, `--prefill`, `--prefill-chunk`, `--print-text`, `--profile`, `--prompt-cache`, `--prompt-ids`, `--recalibrate`, `--repeatable`, `--reserve-gb`, `--sampler-test`, `--seed`, `--serve`, `--shard`, `--size`, `--spec-min-p`, `--temperature`, `--template`, `--tokens`, `--top-k`, `--top-p`, `--version`, `--vram-reserve-mib`
+- INFO / STAT keys (40): `ablate`, `ablate_default`, `arch`, `backend`, `context`, `cpu_threads`, `cvec`, `draft_ms`, `draft_rounds`, `engine`, `engine_kind`, `eos`, `expert_slots`, `experts`, `image_end`, `image_start`, `image_token`, `kv`, `kv_cap`, `logit_bias`, `logprobs`, `lookup`, `lora`, `lora_default`, `ms_tok`, `mtp`, `path`, `ram_slots`, `spec`, `spec_min_p`, `starts`, `think_soft`, `tok_s`, `verify_ms`, `vision`, `vision_max_pixels`, `vision_merge`, `vision_min_pixels`, `vision_patch`, `watchdog_s`
+- GEN keys (38): `ablate`, `backend`, `cold`, `cvec`, `engine`, `host`, `logit_bias`, `logprobs`, `lookup_trust`, `lora`, `marks`, `min_p`, `model`, `penalty_freq`, `penalty_last_n`, `penalty_present`, `penalty_repeat`, `seed`, `shared`, `spec`, `spec_cum`, `spec_min_p`, `spec_mtp`, `spec_n_min`, `starts`, `stop_ids`, `suffix_draft`, `tail`, `temperature`, `think_budget`, `think_dig`, `think_end`, `think_end_also`, `think_soft`, `think_stop`, `think_weak`, `top_k`, `top_p`
 
 ## 6. Plan section 3A against the rows
 

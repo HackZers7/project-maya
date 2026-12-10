@@ -219,6 +219,7 @@ struct decode_setup {
     bool                   want_lp      = false;
     bool                   cvec         = false;  // every append steers with the loaded control vector (append_options)
     bool                   ablate       = false;  // every append projects the loaded refusal direction out
+    bool                   lora         = false;  // every append takes the loaded lora adapter (append_options)
     draft_params           draft;               // (mtp is dropped when the backend has no MTP head)
     std::vector<drafter *> more;                // further draft sources (a trained drafter), asked before the others
     std::string            tag;                 // "" or "<rid> ": after every reply line's type

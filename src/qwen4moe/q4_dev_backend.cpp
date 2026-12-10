@@ -808,6 +808,7 @@ class dev_backend final : public q4::backend {
         sync_all_noexcept();
         drop_graphs();
         release_steer();
+        release_lora();
         for (uint8_t *& p : rec_pin_) {
             if (p != nullptr) {
                 try {
@@ -1041,6 +1042,71 @@ class dev_backend final : public q4::backend {
         release_steer();
     }
 
+    // --- lora adapter on the output head (q4_backend.h, q4_lora.h) ----------------------------------------------
+    bool lora() const override { return true; }  // the head's logits rows take the adapter (q4_dev_lora_head)
+
+    void set_lora(const q4::lora_table & t) override {
+        const q4::hparams & hp = m_.hp();
+        if (t.rank <= 0 || t.rank > q4a_lora_rank_cap) {
+            throw error("lora: a rank of " + std::to_string(t.rank) + "; this backend takes at most " +
+                        std::to_string(q4a_lora_rank_cap));
+        }
+        if (t.n_embd != (int32_t) hp.n_embd || t.n_vocab != (int32_t) hp.n_vocab) {
+            throw error("lora: a table for hidden " + std::to_string(t.n_embd) + ", vocab " +
+                        std::to_string(t.n_vocab) + "; the model's output head is hidden " +
+                        std::to_string(hp.n_embd) + ", vocab " + std::to_string(hp.n_vocab));
+        }
+        if ((int64_t) t.a.size() < (int64_t) t.rank * hp.n_embd ||
+            (int64_t) t.b.size() < (int64_t) hp.n_vocab * t.rank) {
+            throw error("lora: the table's a/b rows are shorter than its rank and the model's sizes");
+        }
+        // the heads whose product is not one plain row of logits per out row take no adapter: Volta's split-plane
+        // head and the row-sharded one (q4_dev_forward_step skips their product), and the bit-plane head (its
+        // product fuses the greedy argmax). An adapter there would change nothing, silently
+        if (split_head_ || sharded_head_ || bp4_ctrl_ != nullptr) {
+            throw error("lora: this backend's output head is the split-plane, the row-sharded or the bit-plane one "
+                        "(a FITQ model on some cards), whose product takes no adapter: start without --lora");
+        }
+        // the strength folds into A on upload (a' = scale * a); B is the output head's rows [n_vocab][rank]
+        std::vector<float> a((size_t) t.rank * hp.n_embd);
+        for (size_t i = 0; i < a.size(); ++i) {
+            a[i] = t.a[i] * t.scale;
+        }
+        const size_t a_bytes = a.size() * sizeof(float);
+        const size_t b_bytes = (size_t) hp.n_vocab * (size_t) t.rank * sizeof(float);
+        sync_all();
+        drop_graphs();
+        release_lora();  // (replaces the one held)
+        try {
+            for (dev_part & pt : parts_) {
+                if (!pt.has_head) {
+                    continue;  // (the device that computes the head's rows is the one that applies the adapter)
+                }
+                pt.lora_a_dev = static_cast<float *>(ops_->alloc(pt.dev, a_bytes, q4_mem::device));
+                pt.lora_b_dev = static_cast<float *>(ops_->alloc(pt.dev, b_bytes, q4_mem::device));
+                ops_->copy(pt.L, pt.lora_a_dev, a.data(), a_bytes);
+                ops_->copy(pt.L, pt.lora_b_dev, t.b.data(), b_bytes);
+                pt.f.lora_a    = pt.lora_a_dev;
+                pt.f.lora_b    = pt.lora_b_dev;
+                pt.f.lora_rank = t.rank;
+            }
+        } catch (...) {
+            release_lora();
+            throw;
+        }
+        lora_set_ = true;
+        sync_all();
+    }
+
+    void clear_lora() override {
+        if (!lora_set_) {
+            return;
+        }
+        sync_all();
+        drop_graphs();
+        release_lora();
+    }
+
     // --- state as bytes (docs/qwen4moe/STATE.md) --------------------------------------------------------------
     bool state_io() const override { return true; }
 
@@ -1111,8 +1177,10 @@ class dev_backend final : public q4::backend {
     q4::append_result append(int32_t seq, const q4::seq_input & in, const q4::append_options & opt) override {
         check_seq(seq);
         const bool ablate_on = opt.ablate && has_steer_;
+        const bool lora_on   = opt.lora && lora_set_;
         for (dev_part & pt : parts_) {
             pt.f.ablate = ablate_on;
+            pt.f.lora_on = lora_on && pt.has_head;  // (the head's part alone applies it; a captured step is keyed on it)
         }
         q4::append_result res;
         seq_t &           S    = seqs_[(size_t) seq];
@@ -1944,6 +2012,8 @@ class dev_backend final : public q4::backend {
         float *                head_arg_dev   = nullptr;
         q4_wdesc               head_w{};
         float *               abl_dev = nullptr;
+        float *               lora_a_dev = nullptr;  // the adapter's A rows, the strength folded in (set_lora)
+        float *               lora_b_dev = nullptr;  // ... its B rows, the output head's [n_vocab][rank]
         std::vector<void *>   allocs;
         uint64_t              alloc_bytes = 0;
         std::vector<void *>   taps_dev;
@@ -4917,7 +4987,8 @@ class dev_backend final : public q4::backend {
         const uint64_t key = (uint64_t) (uint32_t) st.T | (uint64_t) (uint32_t) st.n_out << 8 |
                              (uint64_t) (uint32_t) st.flags << 16 | (uint64_t) (uint32_t) st.slot << 32 |
                              (do_win_commit ? 1ull << 61 : 0ull) |
-                             ((do_argmax || pt.f.greedy_head) ? 1ull << 62 : 0ull) | (pt.f.ablate ? 1ull << 63 : 0ull);
+                             ((do_argmax || pt.f.greedy_head) ? 1ull << 62 : 0ull) | (pt.f.ablate ? 1ull << 63 : 0ull) |
+                             (pt.f.lora_on ? 1ull << 60 : 0ull);
         auto it = pt.graphs_map.find(key);
         if (it == pt.graphs_map.end()) {
             ops_->graph_begin(pt.L);
@@ -5652,6 +5723,26 @@ class dev_backend final : public q4::backend {
         has_steer_ = false;
     }
 
+    void release_lora() noexcept {
+        for (dev_part & pt : parts_) {
+            for (float * p : {pt.lora_a_dev, pt.lora_b_dev}) {
+                if (p != nullptr) {
+                    try {
+                        ops_->release(pt.dev, p, q4_mem::device);
+                    } catch (...) {
+                    }
+                }
+            }
+            pt.lora_a_dev  = nullptr;
+            pt.lora_b_dev  = nullptr;
+            pt.f.lora_a    = nullptr;
+            pt.f.lora_b    = nullptr;
+            pt.f.lora_rank = 0;
+            pt.f.lora_on   = false;
+        }
+        lora_set_ = false;
+    }
+
     static uint8_t * align16(uint8_t * p) { return (uint8_t *) (((uintptr_t) p + 15) & ~(uintptr_t) 15); }
 
     uint8_t * host_rec(int slot) {
@@ -5860,6 +5951,7 @@ class dev_backend final : public q4::backend {
     int32_t                          draft_vocab_env_    = -1;
     std::vector<uint8_t>             tok_is_normal_;
     bool                             has_steer_ = false;
+    bool                             lora_set_ = false;   // an adapter is held (set_lora): a request's lora applies
     std::string                      split_note_;
     std::vector<int>                 manual_counts_;
     std::vector<dev_part>            parts_;
