@@ -63,3 +63,10 @@ Validation run here (CPU-only host, no tiny fixtures):
   gemv/hc/moe/norm/ple/qsa/tiers/golden tests on this checkout. The GPU numerics check
   belongs to the deployment checklist above.
 
+
+Post-merge review fixes (the two-axis review of this commit, run later on the branch): the entrypoint's
+`MAYA_QWEN4_LORA` is now strictly on or off (a value naming a file was a hard departure from the spec's knob
+contract and bypassed the sha256 pin for a hand-named path; it now exits with a clear message instead), a
+`test_lora` counterpart of `test_ablate` covers the request-level 400 path and the GEN key emission in
+`serve/test_server.py`, and `docs/QWEN4.md`'s LoRA bullet names the engine's `--lora FILE --lora-default
+on|off` flags.
