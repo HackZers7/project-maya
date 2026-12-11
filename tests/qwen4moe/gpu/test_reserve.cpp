@@ -18,6 +18,7 @@
 // (q4_gpu_test_reserve_w<W>) and emulation only: a real card's free memory moves with other processes, which is what
 // the double models.  Usage: run from the repository root.
 
+#if !defined(Q4T_LINKED_LAUNCHERS)
 #include "gpu/q4g_ctx.cu"
 #include "gpu/q4g_attn.cu"
 #include "gpu/q4g_attn_fast.cu"
@@ -44,7 +45,13 @@
 #include "gpu/q4g_qsa.cu"
 #include "gpu/q4g_selftest.cu"
 #include "gpu/q4g_pfil.cu"
+#include "gpu/q4g_fitq.cu"
 #include "gpu/q4g_backend.cu"
+#else
+#include "q4_dev_forward.h"
+#include "gpu/q4g_ctx.h"
+#include "gpu/q4k_fb.h"
+#endif
 
 #include "q4_model.h"
 
@@ -168,6 +175,8 @@ void test_squeezed(const std::string & name) {
         CHECK(d->refused() == 1, "squeezed: the refusal did not reach the backend (%d)", d->refused());
         CHECK(gpu->info().n_ctx == 512, "squeezed: n_ctx %lld", (long long) gpu->info().n_ctx);
         CHECK(gpu->memory().vram_used > 0, "squeezed: nothing in VRAM");
+        CHECK(gpu->info().description.find("placement retried 1x") != std::string::npos,
+              "squeezed: retry not noted in description: %s", gpu->info().description.c_str());
     }
     // (the whole device again once the backend is gone: the refused attempt's allocations were given back)
     CHECK(emu_free() == fr0, "squeezed: %zu bytes still allocated", fr0 - emu_free());
