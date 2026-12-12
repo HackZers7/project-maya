@@ -58,7 +58,7 @@ every listed backend, quant or full 1M conversation.
 **Recommended:** [peasantsmith/Qwen4-35B-A3B-FITQ](https://huggingface.co/peasantsmith/Qwen4-35B-A3B-FITQ) (`FITQ-4.0bpw`, setup id `qwen4-fitq-4.0bpw`, 30.2 GB in one `model.fitq` file including its 10.6 GB 4-bit n-gram table and built-in MTP draft layer; see [qwen4moe/FITQ.md](qwen4moe/FITQ.md)).
 
 Unsloth's 23 GGUF quants at one pinned revision of
-[unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (`85a51187`), plus four GSQ-RCO quants from
+[unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (`400b9113`), plus four GSQ-RCO quants from
 [ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) (`59927ab1`). A quant's last part is
 its engram table (unsloth) or the standalone table from Maya's repo (ISTA-DASLab); the sizes below are the files' sizes in GB (the setup rounds the total to whole GB): the main
 file(s) (what goes to the GPUs, or to RAM), the engram table (kept in RAM), and the whole download.
@@ -139,7 +139,7 @@ its standard speed test, and `--check --model qwen4` only checks the PC and prin
 
 ## Drafting
 
-Every main file carries the model's MTP block (`blk.40`), and Maya also hosts the updated 2.0 GB Q8_0 MTP drafter (`MTP/mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf`, passed via `--mtp`). For the GGUF quants the setup defaults to the updated Q8_0 drafter (`--qwen4moe-mtp q8`), sharing matching embedding and output weights with the trunk to keep extra VRAM low; `--qwen4moe-mtp builtin` keeps the main file's built-in MTP block. For a FITQ quant the setup defaults to the Q8_0 drafter file where the whole model fits in VRAM with it, and to the MTP layer inside `model.fitq` otherwise (downloading no drafter file); `--qwen4moe-mtp q8` and `--qwen4moe-mtp builtin` choose either one by hand ([qwen4moe/FITQ.md](qwen4moe/FITQ.md)). The default draft window is `4` (up to 3 drafted tokens per step), and `--drafting auto` measures the best drafting mode and window on your PC and saves it to `<model folder>/maya-qwen4moe/qwen4moe-calibration-<quant>.txt` (`--drafting off` disables drafting; on 12 GB Intel Arc cards drafting defaults to off).
+Every main file carries the model's MTP block (`blk.40`), and Maya also hosts the updated 2.0 GB Q8_0 MTP drafter (`MTP/mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf`, passed via `--mtp`). For the GGUF quants the setup defaults to the updated Q8_0 drafter (`--qwen4moe-mtp q8`), sharing matching embedding and output weights with the trunk to keep extra VRAM low; `--qwen4moe-mtp builtin` keeps the main file's built-in MTP block. For a FITQ quant the setup defaults to the Q8_0 drafter file where the whole model fits in VRAM with it, and to the MTP layer inside `model.fitq` otherwise (downloading no drafter file); `--qwen4moe-mtp q8` and `--qwen4moe-mtp builtin` choose either one by hand ([qwen4moe/FITQ.md](qwen4moe/FITQ.md)). The default draft window is `4` (up to 3 drafted tokens per step), and `--drafting auto` measures the best drafting mode and window on your PC and saves it to `<model folder>/maya-qwen4moe/qwen4moe-calibration-<quant>.txt` (`--drafting off` disables drafting; on 12 GB Intel Arc cards drafting defaults to off). With drafting on, the engine drafts as many tokens a round as pay for their cost on your PC (`spec_adapt`, [PROTOCOL.md](qwen4moe/PROTOCOL.md)); the written tokens are the same as without.
 
 ## Pictures
 
@@ -233,20 +233,31 @@ and `/health`.
   that same set, which the engine reports in `INFO eos=`.
 - **The conversation cache**: restore points at the prompt's turn boundaries, so a repeated prompt reuses what the
   engine holds (the `qwen4moe serve:` log line's `reused`), and the kept conversations are written when the engine
-  quits (`MAYA_Q4_SLOT_KEEP=1`).
+  quits (`MAYA_Q4_SLOT_KEEP=1`). The slots keep the steered conversations only - a request projecting a refusal
+  direction (or a control vector): with the ablation off the slots are off too.
 - **Refusal ablation** (`"ablate": true` on a request, or the Models page's switch): the setup downloads the model's
   direction file (`Qwen4-35B-A3B-refusal-direction.gguf`, a few KB, from Maya's repo's `refusal-directions/`;
   `--ablation off` skips it), loaded and off by default, projected on the CPU, CUDA, HIP and SYCL backends
   ([SETTINGS.md](SETTINGS.md#refusal-ablation-per-request-ablate)). A request without it gets the same tokens as
   with no direction file loaded.
+- **LoRA** (`"lora": true` on a request, or `MAYA_QWEN4_LORA=on`): a rank-37 adapter on the output head
+  (LPFchan's `Qwen4-35B-A3B-Multilingual-Fix-LoRA`, the multilingual fix; v1 reads adapters that touch
+  `output.weight` only), applied beside the output projection on the CPU and CUDA/HIP/SYCL backends, composable
+  with the refusal direction. The engine loads it with `--lora FILE` and `--lora-default on|off`; no setup
+  downloads the adapter: the file is placed in the models mount by hand and the entrypoint pins its sha256
+  ([SETTINGS.md](SETTINGS.md#lora-per-request-lora-qwen4)). A request without it gets the stock model.
 - The **loop guard** is on by default, as for every model; one answer at a time; audio is refused with a 400 ("audio
   is not supported for Qwen4").
+
+The Docker image (`docker/start.py`) keeps a managed `qwen4-35b-a3b` configuration refreshed at every start from
+the `MAYA_QWEN4_*` environment knobs ([SETTINGS.md](SETTINGS.md#qwen4-35b-a3b-maya-qwen4moe)): the GPU list and
+tensor-parallel width (`MAYA_QWEN4_GPUS`, `MAYA_QWEN4_TP`), the context and KV format (`MAYA_QWEN4_CONTEXT`,
+`MAYA_QWEN4_KV`), KV streaming (`MAYA_QWEN4_KV_STREAMING`, `MAYA_QWEN4_KV_RESIDENT`), the CPU lane's threads and
+prompt chunk (`MAYA_QWEN4_CPU_THREADS`, `MAYA_QWEN4_PREFILL`), vision (`MAYA_QWEN4_VISION` and `MAYA_VISION`),
+the refusal direction (`MAYA_QWEN4_ABLATE`) and the LoRA adapter (`MAYA_QWEN4_LORA`).
 
 ## Not yet
 
 - the networked part server;
 - the mixed AMD + NVIDIA helper GPU;
-- the aarch64 and ppc64le CPU targets;
-- one answer at a time (`--parallel` takes a number; this build runs one conversation);
-- tensor parallel and expert parallel (`--tp`, `--ep`);
-- control vectors (`cvec`).
+- the aarch64 and ppc64le CPU targets.

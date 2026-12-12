@@ -3,9 +3,9 @@
 download is done here, at image build time, through Maya's own functions - so a start finds
 every stamp in place and does nothing but write the pack and the configuration.
 
-    python3 docker/build.py [--stage {all,env,engine,vision,hy4}]
+    python3 docker/build.py [--stage {all,env,engine,vision,hy4,qwen4}]
 
-    all (default)   env -> engine -> vision -> hy4, in order
+    all (default)   env -> engine -> vision -> hy4 -> qwen4, in order
     env             Maya's Python environment (.venv: pip's PY_PACKAGES) and llama.cpp's
                     source, fetched at the commit setup.py pins
     engine          the GLM engine (`maya`, target maya: GLM-5.3-Flash, GLM-5.3 and
@@ -15,6 +15,10 @@ every stamp in place and does nothing but write the pack and the configuration.
                     the engine's stamp: always the same cards the engine was built for
     hy4             the Hy4-Flash engine (`maya-hy4`) beside the GLM one: the same build/
                     folder and stamp keep both targets, so only its own sources compile
+                    here; a start finds it built
+    qwen4           the Qwen4-35B-A3B engine (`maya-qwen4moe`) beside the others: tensor
+                    parallel, KV streaming and the hybrid CPU lane land here (the port of
+                    upstream PR #1596); a start finds it built
 
 The script is self-contained about the environment: run with a plain python3 it creates
 ROOT/.venv first (pip's packages and the imports below need it), installs Maya's packages
@@ -127,7 +131,17 @@ def stage_hy4() -> int:
     return _compile_engine("maya-hy4", maya.HY4_EXE, "maya-hy4")
 
 
-STAGES = {"env": stage_env, "engine": stage_engine, "vision": stage_vision, "hy4": stage_hy4}
+def stage_qwen4() -> int:
+    """The Qwen4-35B-A3B engine beside the others: the same build folder and stamp keep every
+    target ("maya", "maya-hy4", "maya-qwen4moe"), so only its own sources compile here - a
+    start finds it built instead of compiling maya-qwen4moe at every container recreation."""
+    import maya           # noqa: PLC0415  the built engine's path
+
+    return _compile_engine("maya-qwen4moe", maya.QWEN4_EXE, "maya-qwen4moe")
+
+
+STAGES = {"env": stage_env, "engine": stage_engine, "vision": stage_vision, "hy4": stage_hy4,
+          "qwen4": stage_qwen4}
 
 
 def ensure_venv(rest: list[str]) -> int:
@@ -144,17 +158,17 @@ def ensure_venv(rest: list[str]) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Maya's image build setup: the .venv, llama.cpp's source, "
-                                             "the engines (maya, maya-hy4) and the vision encoder, "
+                                             "the engines (maya, maya-hy4, maya-qwen4moe) and the vision encoder, "
                                              "compiled at image build time")
     ap.add_argument("--stage", choices=["all", *STAGES], default="all",
-                    help="env (the .venv and llama.cpp), engine, vision or hy4; all runs them in order")
+                    help="env (the .venv and llama.cpp), engine, vision, hy4 or qwen4; all runs them in order")
     args, rest = ap.parse_known_args()
 
     if not in_venv():
         # creates the venv when missing, then execv's into it - this call never returns
         ensure_venv(rest)
 
-    stages = ["env", "engine", "vision", "hy4"] if args.stage == "all" else [args.stage]
+    stages = ["env", "engine", "vision", "hy4", "qwen4"] if args.stage == "all" else [args.stage]
     for stage in stages:
         rc = STAGES[stage]()
         if rc != 0:

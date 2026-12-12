@@ -201,7 +201,8 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
         if fam == Q.QWEN4:                             # (not listed by the manifest, or no setup for it yet: no row)
             if key in q4:
                 row = {"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "other",
-                       "by": Q.qwen4_by(key), "note": _note(fam, key, backend), "installed": (fam, key) in have,
+                       "by": q4[key].get("by") or Q.qwen4_by(key), "note": _note(fam, key, backend),
+                       "installed": (fam, key) in have,
                        "size_gb": round(float(q4[key]["download_gb"]), 1) if q4[key].get("download_gb") else None}
                 if Q.QWEN4_NAMES.get(key) in Q.QWEN4_FITQ_BITS:   # (FITQ: the first row, recommended where it runs)
                     runs, why = fitq_runs if fitq_runs is not None else _qwen4_fitq_runs(cfg)
@@ -286,9 +287,9 @@ def _hy4_downloads() -> dict:
 
 def _qwen4_downloads() -> dict:
     """Qwen4-35B-A3B's downloads, by the setup's key ("ud-q4_k_xl"): the quants whose files the download manifest
-    (maya_quants.QWEN4_MANIFEST) pins at a published commit, each with the GB of its files - read by the setup's own
-    reader (tools/qwen4moe_setup.py), so a row is listed the day the setup can download it; none until maya.py sets
-    the model up (its set_up_qwen4moe)."""
+    (maya_quants.QWEN4_MANIFEST) pins at a published commit, each with the GB of its files and its maker - read by the
+    setup's own reader (tools/qwen4moe_setup.py: choices), so a row is listed the day the setup can download it; none
+    until maya.py sets the model up (its set_up_qwen4moe)."""
     try:
         sys.path.insert(0, str(ROOT))
         import maya                                    # (the setup; nothing runs on import)
@@ -298,7 +299,8 @@ def _qwen4_downloads() -> dict:
         man = S.load_manifest()
         if not S.published(man):
             return {}
-        return {n.lower(): {"name": n, "download_gb": S.download_gb(man, n)} for n in S.listed(man)}
+        return {n.lower(): {"name": n, "download_gb": S.download_gb(man, n), "by": Q.qwen4_by(n)}
+                for n in S.choices(man)}
     except (Exception, SystemExit):  # noqa: BLE001 - the setup or its manifest not readable: not offered
         return {}
 

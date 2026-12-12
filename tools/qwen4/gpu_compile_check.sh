@@ -298,9 +298,10 @@ if [ "$LINT" = 1 ]; then
                 hits= ;;
         esac
         [ -z "$hits" ] || lint_report "$f" "breaks the kernel rules (use q4_gpu.h: q4_item, q4_sync, Q4G(...), Q4_LAUNCH, q4_shfl*, q4_ballot, Q4_UNROLL, Q4_DYNAMIC_SMEM in entry points)" "$hits"
-        # exception: host-side std::chrono::duration<double> BW probe (q4g_ctx.cu) and CUDA sm_70-only 64-bit atomicMax(unsigned long long *) (q4k_fitq_tc_f16.h)
+        # exceptions: host-side std::chrono::duration<double> BW probe (q4g_ctx.cu), CUDA sm_70-only 64-bit
+        # atomicMax(unsigned long long *) (q4k_fitq_tc_f16.h), and CUDA/HIP-only IEEE FP64 glibc expf parity (q4k_route.h)
         case "$b" in
-            q4g_ctx.cu | q4k_fitq_tc_f16.h) ;;
+            q4g_ctx.cu | q4k_fitq_tc_f16.h | q4k_route.h) ;;
             *) lint_numbers "$f" ;;
         esac
         # every entry point declares its work-group size, so the compilers budget registers for it (rule R4)

@@ -90,6 +90,7 @@ struct gguf_tensor {
     int64_t                  ne[4]  = {1, 1, 1, 1};  // ggml order: ne[0] is the contiguous dimension
     uint32_t                 type   = 0;             // ggml type id (or T_FITQ / T_FITQ_TABLE)
     uint64_t                 offset = 0;             // offset in its part's data section
+    uint64_t                 file_offset = 0;        // byte offset from start of part_path(part) (GGUF; 0 if in-memory)
     uint32_t                 part   = 0;             // which file holds it: an index for gguf_model_file::part_path()
     const uint8_t *          data   = nullptr;       // mapped bytes
     uint64_t                 nbytes = 0;
@@ -172,6 +173,10 @@ public:
 
     const std::vector<gguf_tensor> & tensors() const { return tensors_; }
     const gguf_tensor *              tensor(const std::string & name) const;
+    // Locates expert e (eb bytes) of a 3-D expert tensor on disk (part index for part_path() and byte offset), for
+    // O_DIRECT / unbuffered drive-tier reads; returns false if not file-backed.
+    bool locate_expert(const gguf_tensor & t, uint64_t e, uint64_t eb,
+                       uint32_t & part_out, uint64_t & file_off_out) const;
 
 private:
     gguf_model_file();

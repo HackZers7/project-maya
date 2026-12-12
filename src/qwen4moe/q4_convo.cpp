@@ -402,7 +402,7 @@ struct convo::impl {
     // Sets the live conversation aside as bytes. move: the live sequence is emptied (its points freed); else a copy
     // is kept and the live one goes on as it is.
     void set_aside(bool move) {
-        if (live.empty() || seq < 0 || steer_key != 0) {  // (a steered conversation is not set aside)
+        if (live.empty() || seq < 0 || steer_key == 0) {  // (the slots keep the steered conversations only)
             return;
         }
         kept_conv c;
@@ -710,8 +710,8 @@ struct convo::impl {
         if (o.file.empty() || !io) {
             return;
         }
-        if (steer_key != 0) {  // (a steered conversation is not written: its setting is not recorded in the file)
-            say("maya-qwen4moe: slots: the conversation is steered: nothing is written to the file");
+        if (steer_key == 0) {  // (the slots keep the steered conversations only: the file records no setting)
+            say("maya-qwen4moe: slots: the conversation is not steered: nothing is written to the file");
             return;
         }
         std::vector<kept_conv> all;
@@ -980,11 +980,11 @@ void convo::set_steer(uint32_t key) {
     if (!P.steer_seen) {
         P.steer_seen = true;
         P.steer_key  = key;
-        if (key != 0 && !P.kept.empty()) {  // (the file keeps no record of a conversation's setting)
-            while (!P.kept.empty()) {
+        if (key == 0 && !P.kept.empty()) {  // (the file keeps the steered conversations; a request that is not
+            while (!P.kept.empty()) {       //  steered cannot go on from them)
                 P.kept_erase(P.kept.size() - 1);
             }
-            P.say("maya-qwen4moe: slots: a steered request: the conversations read from the file are given up");
+            P.say("maya-qwen4moe: slots: a non-steered request: the conversations read from the file are given up");
         }
         return;
     }

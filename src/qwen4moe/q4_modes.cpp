@@ -173,6 +173,7 @@ ids_run_result run_ids(backend & be, const ids_run_options & o) {
         ao.chunk      = o.chunk;
         ao.cvec       = o.cvec;
         ao.ablate     = o.ablate;
+        ao.lora       = o.lora;
         std::vector<int32_t> argmax_ids;
         const bool           want_argmax = !smp && !dump.is_open() && bi.fast_greedy_argmax;
         if (want_argmax) {
@@ -221,6 +222,7 @@ ids_run_result run_ids(backend & be, const ids_run_options & o) {
             ad.logits_out = &logits;
             ad.cvec       = o.cvec;
             ad.ablate     = o.ablate;
+            ad.lora       = o.lora;
             argmax_ids.clear();
             if (want_argmax) {
                 ad.logits_out = nullptr;

@@ -1202,8 +1202,9 @@ class Qwen4moeContract(unittest.TestCase):
     def test_31_cold(self):
         """11.31 [7.2, check-modes] reuse off: cold=1 on a request reads its prompt from 0 (reused 0) and writes the
         same tokens; the points it took still serve the next warm request; MAYA_Q4_NO_REUSE=1 does it for every
-        request of a start, which says so on its log line - with MAYA_Q4_SLOT_KEEP=1 too: a conversation set aside is
-        not taken back, while the same requests with reuse on do take it back."""
+        request of a start, which says so on its log line - with MAYA_Q4_SLOT_KEEP=1 too (its engines load a
+        direction: the slots keep the steered conversations only): a conversation set aside is not taken back, while
+        the same requests with reuse on do take it back."""
         ref = self.reference()
         warm = self.gen(16, self.keys())
         self.check(warm, self.prompt, 16)
@@ -1229,9 +1230,15 @@ class Qwen4moeContract(unittest.TestCase):
         self.quit(proc, "MAYA_Q4_NO_REUSE=1")
         self.assertIn("env MAYA_Q4_NO_REUSE=1", log_path.read_text(encoding="utf-8"))
         # and with kept conversations: a cold start must not take one back either, while the same requests with
-        # reuse on do (so a prompt that goes on from a conversation set aside is what is being read from 0)
+        # reuse on do (so a prompt that goes on from a conversation set aside is what is being read from 0).
+        # The slots keep the steered conversations only, so these engines load a direction (--ablate-default is on,
+        # the engine's default: every request of them steers)
+        cv = Path(self.tmp.name) / "slots-direction.gguf"
+        write_controlvector(cv, int(gguf_metadata(GGUF)["qwen4exp.embedding_length"]), [1])
+        steered = self.args + ["--ablate", str(cv)]
+
         def kept_reuse(env, name):
-            proc, lines, _ = self.spawn_ready(name, self.args, env)
+            proc, lines, _ = self.spawn_ready(name, steered, env)
             parent = self.gen(8, self.keys(), proc=proc, lines=lines)
             self.check(parent, self.prompt, 8)
             self.gen(8, self.keys(), ids=self.other, proc=proc, lines=lines)  # (sets the parent aside)
@@ -1248,14 +1255,20 @@ class Qwen4moeContract(unittest.TestCase):
                            "the kept conversation was not reused with reuse on (the cold case proves nothing)")
 
     def test_32_kept_conversations(self):
-        """11.32 [7.3] the kept conversations' file through the real engine: an agent's parent is set aside when a
-        worker behind the same system prompt takes over, written at QUIT, read before the next READY, and its next
-        turn reuses its prompt's end with the same tokens."""
+        """11.32 [7.3] the kept conversations' file through the real engine (both starts load a direction: the slots
+        keep the steered conversations only): an agent's parent is set aside when a worker behind the same system
+        prompt takes over, written at QUIT, read before the next READY, and its next turn reuses its prompt's end
+        with the same tokens."""
         path = Path(self.tmp.name) / "slots.q4slots"
         env = dict(os.environ, MAYA_Q4_SLOT_KEEP="1", MAYA_Q4_SLOT_MIN="1", MAYA_Q4_SLOT_CAP="4",
                    MAYA_Q4_SLOT_FILE=str(path))
-        ref = self.reference()
-        proc, lines, log_path = self.spawn_ready("slots-1", self.args, env)
+        # the slots keep the steered conversations only: both engines load a direction (--ablate-default is on, the
+        # engine's default: every request of them steers), and parent is then the steered baseline its turn is read
+        # against - the plain reference is another model's answer
+        cv = Path(self.tmp.name) / "slots-direction.gguf"
+        write_controlvector(cv, int(gguf_metadata(GGUF)["qwen4exp.embedding_length"]), [1])
+        steered = self.args + ["--ablate", str(cv)]
+        proc, lines, log_path = self.spawn_ready("slots-1", steered, env)
         parent = self.gen(8, self.keys(), proc=proc, lines=lines)
         self.check(parent, self.prompt, 8)
         worker = self.gen(8, self.keys(), ids=self.other, proc=proc, lines=lines)
@@ -1265,13 +1278,12 @@ class Qwen4moeContract(unittest.TestCase):
         self.assertRegex(log, r"slots: set aside a conversation of \d+ tokens")
         self.assertRegex(log, r"slots: wrote \d+ conversations? \(")
         self.assertTrue(path.exists(), f"no kept conversations' file at {path}")
-        proc2, lines2, log2_path = self.spawn_ready("slots-2", self.args, env)
+        proc2, lines2, log2_path = self.spawn_ready("slots-2", steered, env)
         self.assertRegex(log2_path.read_text(encoding="utf-8"), r"slots: read 2 conversations from ")
         back = self.gen(8, self.keys(), proc=proc2, lines=lines2)
         r = self.check(back, self.prompt, 8)
         self.assertEqual(r["reused"], len(self.prompt) - 1, "the kept parent's next turn did not reuse its end")
         self.assertEqual(back["T"], parent["T"], "the kept conversation wrote other tokens")
-        self.assertEqual(back["T"], ref[:8])
         self.quit(proc2, "the second slots engine")
 
     def test_33_tail_position(self):

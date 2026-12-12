@@ -43,6 +43,7 @@ struct q4_mem_knobs {
     int                   mtp_vram         = -1;  // -1: auto (Pascal only); 0 off; 1 pin MTP layer experts in VRAM
     int                   drop_mmap        = -1;  // -1: auto (Pascal only); 0 off; 1 drop clean mmap cache after copy
     bool                  expert_tables    = false;  // q4w_options::expert_tables
+    bool                  direct_io        = false;  // MAYA_Q4_DIRECT_IO=1: O_DIRECT / unbuffered drive-tier reads
     std::string           profile, profile_out;
 
     uint64_t cap_for(int dev) const {
@@ -121,6 +122,7 @@ struct q4_mem_split {
     int32_t                  kv_ram_pages  = 0;  // overflow pages in pinned RAM (kv_vram_pages..)
     bool                     kraw_ram      = false;  // indexer raw keys placed in pinned RAM
     std::vector<uint32_t>    hot;              // the hot order the plan took (q4w_options::hot)
+    std::vector<uint64_t>    profile_counts;   // loaded profile routing counts (empty when no profile was read)
     std::vector<std::string> notes;            // INFO lines
 };
 
@@ -148,6 +150,8 @@ q4_mem_split_multi q4_mem_plan_multi(const q4::model & m, q4w_options wo, const 
                                      uint64_t vram_reserve, uint64_t ram_experts_opt,
                                      const std::vector<q4_mem_need> & needs, const q4_mem_knobs & k, q4w_plan & plan);
 
+// Reads a profile file into [n_planned * n_expert] routing counts; empty when path is empty.
+std::vector<uint64_t> q4_expert_profile_read(const std::string & path, uint32_t n_planned, uint32_t n_expert);
 // The hot order of a profile file (q4w_options::hot); empty when path is empty. A profile is text: a first line
 // "q4-expert-profile <planned layers> <experts>", then "<layer> <expert> <count>" lines (any order; missing: 0). The
 // order: count descending, ties by index order (expert-major). Throws q4::error for a file that is not a profile
@@ -174,7 +178,7 @@ class q4_expert_tiers {
     // hot: the plan's order (q4w_options::hot, empty: by index). pin_cap: the most bytes the tiers pin (an allocation
     // past it fails as a refused pin does; tests).
     q4_expert_tiers(q4_dev_ops & ops, q4w_plan & plan, int32_t T_cap, const std::vector<uint32_t> & hot,
-                    int n_threads = 0, uint64_t pin_cap = UINT64_MAX);
+                    int n_threads = 0, uint64_t pin_cap = UINT64_MAX, bool direct_io = false);
     ~q4_expert_tiers();
     q4_expert_tiers(const q4_expert_tiers &)             = delete;
     q4_expert_tiers & operator=(const q4_expert_tiers &) = delete;
@@ -270,6 +274,24 @@ class q4_expert_tiers {
     bool     has_unpinned() const { return n_unpinned_ > 0; }
     bool     needs_prepare() const { return ring_slots_ > 0; }
     bool     ring_in_vram() const { return ring_in_vram_; }
+    bool     direct_io() const { return direct_active_; }
+    uint64_t direct_reads() const { return direct_reads_; }
+    uint64_t direct_bytes() const { return direct_bytes_; }
+    bool     can_promote() const;
+
+    struct swap_record {
+        int32_t  layer        = 0;
+        int32_t  promoted     = 0;
+        int32_t  demoted      = 0;
+        q4w_tier demoted_tier = q4w_tier::ram;
+    };
+    // Dynamic hot-cache runtime promotion: updates EWMA expert heat from host counts + optional device router count
+    // deltas, swaps up to max_swaps hot RAM/drive experts into cold VRAM slots of the same layer, and updates dtable.
+    // Returns number of experts promoted into VRAM.
+    size_t promote(const q4_launch & l, const std::vector<uint32_t> * dev_delta, int32_t max_swaps,
+                   const std::vector<std::vector<int8_t>> * helper_of = nullptr,
+                   std::vector<swap_record> * out_swaps = nullptr);
+
     uint32_t n_vram() const { return n_[0]; }
     uint32_t n_ram() const { return n_[1]; }
     uint32_t n_file() const { return n_[2]; }
@@ -281,10 +303,19 @@ class q4_expert_tiers {
     uint64_t lookups() const { return lookups_; }        // drive-tier experts asked for
     uint64_t hits() const { return hits_; }              // of those, already in the ring
     const std::vector<uint64_t> & counts() const { return counts_; }  // [n_planned * n_expert] routing counts
+    // routing counts kept elsewhere (the device router's), added to these ([n_planned * n_expert] at most)
+    void add_counts(const std::vector<uint32_t> & c) {
+        for (size_t i = 0; i < c.size() && i < counts_.size(); ++i) {
+            counts_[i] += c[i];
+        }
+    }
+    std::string profile_in;   // loaded profile path (when matching profile_out, prior counts are merged on close)
     std::string profile_out;  // when set, the routing counts are written there as a profile when the tiers close
     uint32_t    profile_layers = 0;  // ... naming this many layers at least (the model's, with the MTP block)
     // writes the profile now (the caller decides how often); false and why when it cannot be written
     bool        profile_save(std::string * why) const;
+    // Records prior profile counts (for non-destructive accumulation on close) and gently seeds hot-cache heat_.
+    void set_profile_prior(const std::string & in_path, const std::vector<uint64_t> & prior);
 
   private:
     struct table {
@@ -360,7 +391,7 @@ class q4_expert_tiers {
     std::unordered_map<uint32_t, std::vector<const uint8_t *>> home_;  // a staged expert's RAM addresses, per table
     uint64_t                              n_staged_ = 0, staged_bytes_ = 0, n_stagings_ = 0;
     std::vector<q4_profile_row>           carried_;  // the profile's rows of layers this start does not plan
-    // placement by use
+    // placement by use and dynamic hot-cache promotion
     bool     same_sizes(int ia, uint32_t a, int ib, uint32_t b) const;
     bool     swap_pair(const q4_launch & l, int ia, uint32_t a_ram, int ib, uint32_t b_vram);
     std::vector<float>                    heat_;        // [n_planned * n_expert] recent use
@@ -375,4 +406,13 @@ class q4_expert_tiers {
     bool                                  use_swap_pin_   = false;
     uint64_t                              picks_[2] = {0, 0}, swaps_ = 0;
     double                                swap_s_ = 0.0, upload_s_ = 0.0;  // measured: all swaps, their bus part
+    std::vector<uint64_t>                 prior_counts_;
+    bool                                  direct_req_    = false;
+    bool                                  direct_active_ = false;
+    uint64_t                              direct_reads_  = 0;
+    uint64_t                              direct_bytes_  = 0;
+    std::vector<std::unique_ptr<q4::os::direct_file>> direct_files_;
+    std::vector<uint64_t>                 prev_host_counts_;
+    uint8_t *                             promo_stage_       = nullptr;
+    uint64_t                              promo_stage_bytes_ = 0;
 };

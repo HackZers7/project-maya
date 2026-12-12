@@ -125,6 +125,7 @@ struct q4w_tensor {
     uint64_t                expert_bytes = 0;    // experts: bytes of one expert (n_out * row_bytes)
     bool                    slots = false;       // experts: per-expert device slots and a table of their pointers
                                                  // (not every expert resident, or too large for one allocation)
+    bool                    hc_i8 = false;       // F16 HC matrix quantized to group-64 INT8 + FP16 scales on upload
     uint64_t                bytes = 0;           // bytes the device holds (raw: the resident blocks; vec: 4 * n)
     uint64_t                fitq_meta_bytes = 0; // FITQ per-device metadata bytes (slice descs, signs, perm/map)
     const float *           host_vec = nullptr;  // vec: the host copy
@@ -168,6 +169,7 @@ struct q4w_options {
     bool                  pin_mtp_vram  = false;  // keep MTP layer routed experts resident in VRAM (Pascal / opt-in)
     bool                  drop_mmap     = false;  // release clean mmap page-cache copies after upload (Pascal / opt-in)
     bool                  mtp_q4        = false;  // convert external Q8_0 MTP dense/head tensors to T_Q4_0 at load
+    bool                  pack_hc_i8 = false;     // quantize fusable F16 HC weights to group-64 INT8 + FP16 scales
     std::string           backend = "GPU";  // named when a type has no decoder (3.4): "tensor <name>: type <type> is
                                             // not supported by the <backend> backend"
 };

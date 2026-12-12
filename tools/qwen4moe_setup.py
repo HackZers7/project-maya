@@ -290,7 +290,7 @@ def shown(key=None, gb: float | None = None) -> str:
 
 
 def ids() -> list:
-    """Every offered quant's setup id, the smallest first (NOT_OFFERED: none of those)."""
+    """Every offered quant's setup id, FITQ first, then the GGUFs the smallest first (NOT_OFFERED: none of those)."""
     return [setup_id(n.lower()) for n in OFFERED]
 
 
@@ -556,6 +556,12 @@ def download_gb(man: dict, name: str) -> float | None:
             return None
         total += pins[hub].size
     return total / 1e9
+
+
+def choices(man: dict) -> list:
+    """What the setup's picker and the Models page offer: the quants the manifest pins (listed, FITQ first, then the
+    GGUFs the smallest first)."""
+    return listed(man)
 
 
 # ---------------------------------------------------------------------------------------------------- choices
@@ -1064,10 +1070,11 @@ def plan(man: dict, key, model_dir: Path, table: str | None = None, mtp: str = D
 
 
 def _vision_want(pins: dict, vision: str, backend: str, engine_flags, notes: list):
-    """The vision file's Want for a plan, or None (said in notes): the same rules for every quant."""
+    """The vision file's hub path for a plan, or None (said in notes): the same rules for every quant."""
     if vision != "off" and backend == "intel":
         notes.append("pictures are not on Intel GPUs yet: text only")
-    elif vision != "off" and not serves_pictures(engine_flags):
+        return None
+    if not serves_pictures(engine_flags):
         notes.append(f"pictures: this {ENGINE} reads no pictures in --serve yet (no {MMPROJ_FLAG} with --serve) - "
                      f"text only")
     elif vision != "off":

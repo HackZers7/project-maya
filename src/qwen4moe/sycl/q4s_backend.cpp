@@ -91,6 +91,7 @@ template <int OP> class q4s_k_fb_elem;
 class q4s_k_fb_moe_x4;
 class q4s_k_fb_moe_comb4;
 class q4s_k_fb_moe_comb_bf16_4;
+class q4s_k_fb_steer_proj;
 
 struct alignas(16) q4s_f4 {
     float v[4];
@@ -109,6 +110,10 @@ const char * q4s_fb_name(int32_t op) {
         case q4fb_moe_x: return "moe_x";
         case q4fb_moe_comb: return "moe_comb";
         case q4fb_moe_comb_bf16: return "moe_comb_bf16";
+        case q4fb_moe_combine: return "moe_combine";
+        case q4fb_last_h: return "last_h";
+        case q4fb_steer_add: return "steer_add";
+        case q4fb_steer_proj: return "steer_proj";
         default: return "unknown";
     }
 }
@@ -123,11 +128,11 @@ template <int OP> void q4s_fb_elem(sycl::queue & q, const q4a_fb & a, int64_t X,
 }
 
 void q4s_fb_launch(sycl::queue & q, const q4a_fb & a) {
-    if (a.seq.step == nullptr || a.seq.T_cap <= 0) {
+    if (a.T <= 0 && (a.seq.step == nullptr || a.seq.T_cap <= 0)) {
         throw q4::error(std::string("SYCL backend: the fallback kernel ") + q4s_fb_name(a.op) +
                         " has no step record");
     }
-    const int64_t Tc = a.seq.T_cap;
+    const int64_t Tc = a.T > 0 ? a.T : a.seq.T_cap;
     if (a.op == q4fb_moe_x && (a.n & 3) == 0 && (((uintptr_t) a.a & 15u) == 0u) && (((uintptr_t) a.y & 15u) == 0u)) {
         const int64_t n4 = a.n >> 2;
         const size_t  gy = (size_t) (Tc * (a.k_il > 1 ? a.k_il : 1));
@@ -244,7 +249,21 @@ void q4s_fb_launch(sycl::queue & q, const q4a_fb & a) {
         Q4FB_ELEM(q4fb_moe_x, a.n, Tc * (a.k_il > 1 ? a.k_il : 1))
         Q4FB_ELEM(q4fb_moe_comb, a.n, Tc)
         Q4FB_ELEM(q4fb_moe_comb_bf16, a.n, Tc)
+        Q4FB_ELEM(q4fb_moe_combine, a.n, Tc)
+        Q4FB_ELEM(q4fb_last_h, a.n, 1)
+        Q4FB_ELEM(q4fb_steer_add, a.n, Tc * a.hc)
 #undef Q4FB_ELEM
+        case q4fb_steer_proj: {
+            const size_t lb = (size_t) (q4fb_nt / 16 + 1) * sizeof(float);
+            q.submit([&](sycl::handler & h) {
+                q4s_lds_acc lds(q4s_lds_size(lb), h);
+                h.parallel_for<q4s_k_fb_steer_proj>(q4s_range((size_t) (Tc * a.hc), 1, 1, q4fb_nt),
+                                                    [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4fb_nt) {
+                                                        q4fb_steer_proj_body(q4_item(ndi), q4s_lds_ptr(lds), a);
+                                                    });
+            });
+            break;
+        }
         default:
             throw q4::error("SYCL backend: unknown fallback op " + std::to_string(a.op));
     }
@@ -259,10 +278,14 @@ void q4s_fb_check(sycl::queue & q) {
     Q4FB_CK(q4fb_moe_x)
     Q4FB_CK(q4fb_moe_comb)
     Q4FB_CK(q4fb_moe_comb_bf16)
+    Q4FB_CK(q4fb_moe_combine)
+    Q4FB_CK(q4fb_last_h)
+    Q4FB_CK(q4fb_steer_add)
 #undef Q4FB_CK
     q4s_check_kernel<q4s_k_fb_moe_x4>(q, q4fb_nt, "q4s_fb_moe_x4");
     q4s_check_kernel<q4s_k_fb_moe_comb4>(q, q4fb_nt, "q4s_fb_moe_comb4");
     q4s_check_kernel<q4s_k_fb_moe_comb_bf16_4>(q, q4fb_nt, "q4s_fb_moe_comb_bf16_4");
+    q4s_check_kernel<q4s_k_fb_steer_proj>(q, q4fb_nt, "q4fb_steer_proj");
 }
 
 // a launch: a SYCL (or other non-q4) exception becomes q4::error naming the family (3.9)

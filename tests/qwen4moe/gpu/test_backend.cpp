@@ -85,6 +85,7 @@
 #    include "gpu/q4g_norm.cu"
 #    include "gpu/q4g_ple.cu"
 #    include "gpu/q4g_qsa.cu"
+#    include "gpu/q4g_route.cu"
 #    include "gpu/q4g_selftest.cu"
 #    include "gpu/q4g_pfil.cu"
 #    include "gpu/q4g_fitq.cu"
@@ -412,6 +413,7 @@ void run_kept(const std::string & name, q4::model & m, const q4::gpu_backend_opt
         q4::convo            cv(*be, o, quiet);
         q4::convo_marks      mk;
         std::vector<int64_t> snaps;
+        cv.set_steer(1);  // (the slots keep the steered conversations only)
         cv.load();
         CHECK(cv.prepare(a, mk, snaps, false) == 0, "%s: a conversation was found before any was written",
               name.c_str());
@@ -429,6 +431,7 @@ void run_kept(const std::string & name, q4::model & m, const q4::gpu_backend_opt
     q4::convo            cv(*be, o, quiet);
     q4::convo_marks      mk;
     std::vector<int64_t> snaps;
+    cv.set_steer(1);  // (a start whose first request is steered keeps the steered conversations read from the file)
     cv.load();
     CHECK(cv.kept() == 1, "%s: the file did not hold the conversation set aside", name.c_str());
     const uint64_t kept_b = cv.kept_bytes();

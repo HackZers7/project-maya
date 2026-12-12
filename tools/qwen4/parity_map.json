@@ -857,7 +857,9 @@
     "setting:MAYA_GLM_PREFILL_CPU_BASE",
     "setting:cpu_split",
     "setting:pcie_frac_head",
-    "setting:MAYA_DS4_CPU_SPLIT_COLS"
+    "setting:MAYA_DS4_CPU_SPLIT_COLS",
+    "setting:--pcie-share",
+    "setting:MAYA_Q4_NO_MOE_DMA"
    ],
    "status": "planned: GPU backend (G12), 3A (The PCIe/CPU split reported, INFO pcie_frac, and tunable per request)",
    "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
@@ -1172,7 +1174,9 @@
     "flag:--main-gpu",
     "flag:--tp-chunk",
     "flag:--tp-ffn-rows",
-    "setting:IK2_TP"
+    "setting:IK2_TP",
+    "setting:MAYA_Q4_TP_EP",
+    "setting:MAYA_Q4_NO_TP_AR2"
    ],
    "status": "planned: GPU backend (G12), 3A (Multi-GPU: tensor parallel --tp N with --main-gpu)",
    "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
@@ -2461,6 +2465,47 @@
     "branch:serve/server.py:maya_parts.make_vision"
    ],
    "status": "n/a: the local deployment's server features - the whole server shares them, nothing of the maya-qwen4moe engine itself"
+  },
+  {
+   "id": "qwen4moe-kernel-knobs",
+   "feature": "maya-qwen4moe's own kernel, launch, helper-GPU, routing and CPU thread-pool switches (A/B arms, debug fallbacks and latency tuning)",
+   "covers": [
+    "setting:MAYA_Q4_NO_HELPER",
+    "setting:MAYA_Q4_HOST_ROUTE",
+    "setting:MAYA_Q4_NO_HC_FUSE",
+    "setting:MAYA_Q4_POOL_SPIN_US"
+   ],
+   "status": "n/a: maya-qwen4moe's own kernel, launch, lane and thread-pool switches (A/B arms, fallbacks and fusions), like the other engines' MAYA_<FAMILY>_* knobs"
+  },
+  {
+   "id": "lora-adapter",
+   "feature": "Runtime LoRA adapter on the output head (--lora FILE, --lora-default on|off; per-request GEN lora=1|0 and the lora request field; the server's lora_args / lora_choice and the container's MAYA_QWEN4_LORA)",
+   "covers": [
+    "setting:lora",
+    "setting:--lora-default",
+    "setting:MAYA_QWEN4_LORA",
+    "branch:serve/models.py:lora_args",
+    "branch:serve/models.py:lora_choice",
+    "branch:serve/models.py:choices"
+   ],
+   "status": "done",
+   "qwen4moe": [
+    "--lora",
+    "--lora-default",
+    "gen:lora",
+    "key:lora_default"
+   ],
+   "test": [
+    "tests/qwen4moe/test_lora.cpp",
+    "serve/test_qwen4moe_models.py",
+    "serve/test_models.py"
+   ],
+   "cuda": "the adapter multiplies the head's mixed rows by A and adds B's rows in lora_head (q4_dev_forward.cpp); sharded across the TP ranks with --tp",
+   "hip": "the same kernels as CUDA (gpu/q4g_backend.cu)",
+   "sycl": "the same forward path (sycl/q4s_backend.cpp)",
+   "os": "Linux and Windows; MAYA_QWEN4_LORA places the pinned adapter in the Docker container",
+   "tested_on": "Sun (CPU, x86-64, CUDA/HIP/SYCL device emulation)",
+   "note": "the MTP drafter never applies the adapter; without --lora or with lora=0 the head runs unchanged"
   }
  ]
 }

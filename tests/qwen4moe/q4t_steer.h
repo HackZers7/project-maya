@@ -356,7 +356,7 @@ inline void steer_e2e(q4::backend & gpu, q4::backend & cpu, const q4::model & m,
     }
     char buf[160];
     rep.check(gpu.steering(q4::steer_kind::ablation), "steering(ablation) is true");
-    rep.check(!gpu.steering(q4::steer_kind::control_vector), "steering(control_vector) is false");
+    rep.check(gpu.steering(q4::steer_kind::control_vector), "steering(control_vector) is true");
 
     // off, no table
     std::vector<int32_t>     dec_plain;

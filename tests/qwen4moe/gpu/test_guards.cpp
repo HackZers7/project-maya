@@ -48,6 +48,7 @@
 #include "../../../src/qwen4moe/gpu/q4g_norm.cu"
 #include "../../../src/qwen4moe/gpu/q4g_ple.cu"
 #include "../../../src/qwen4moe/gpu/q4g_qsa.cu"
+#include "../../../src/qwen4moe/gpu/q4g_route.cu"
 #include "../../../src/qwen4moe/gpu/q4g_selftest.cu"
 #include "../../../src/qwen4moe/gpu/q4g_pfil.cu"
 #include "../../../src/qwen4moe/gpu/q4g_fitq.cu"

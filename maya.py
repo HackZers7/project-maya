@@ -14131,7 +14131,7 @@ def qwen4_choose_quant(a, prev: dict, man: dict, vrams: list, ram_gb: float, ctx
             fail(f"--qwen4moe-quant {given}: not a known {QWEN4_SHOWN} quant",
                  "one of: " + ", ".join(Q4S.OFFERED))
         return key
-    names = Q4S.listed(man)
+    names = Q4S.choices(man)                           # (the manifest's quants: FITQ first, then the GGUFs)
     if not Q4S.published(man) or not names:
         fail(f"the download list of {QWEN4_SHOWN} ({Q4S.MANIFEST}) is not there yet: the setup cannot download its "
              "files", f"with the GGUF files in a folder: {ME} --setup --model qwen4 --model-dir <folder>")
@@ -14237,7 +14237,8 @@ def qwen4_tokenizer_step(a, d: Path, first: Path) -> Path:
     GGUF, the template or the tokenizer's code changed (--repack: always)."""
     step(6, "the tokenizer and the chat template")
     out = d / Q4S.DIR
-    own = next((f for f in (first.parent / "chat_template.jinja", d / "chat_template.jinja") if f.is_file()), None)
+    own = next((f for f in (first.parent / "chat_template.jinja", d / "chat_template.jinja")
+                if f.is_file() and f.parent != first), None)
     if not os.access(existing(out), os.W_OK):
         fail(f"{d} is not writable: the tokenizer is written next to the model", "pass --model-dir with a writable folder")
     try:
@@ -14268,7 +14269,7 @@ def qwen4_check_preview(a, pc: dict) -> None:
         ok(f"{QWEN4_SHOWN}: suggested {Q4S.shown(best.lower(), Q4S.download_gb(man, best))} - its main file "
            f"{Q4S.main_gb(man, best):.1f} GB" + (f"; {v['mode_name']}, {v['speed']}" if v["mode"] else ""))
     named = Q4S.name_of(getattr(a, "qwen4moe_quant", None))
-    if named and named != best and named in Q4S.listed(man):   # (the one asked for: how it runs here)
+    if named and named != best and named in Q4S.choices(man):  # (the one asked for: how it runs here)
         v = Q4S.fit_verdict(named, vrams, ram_fit, ctx, kv, unified=apu, ram_total_gb=ram)
         line = (f"{named} (asked for): its main file {Q4S.main_gb(man, named):.1f} GB; "
                 f"{v['line']} at {context_label(ctx)}")
@@ -14691,10 +14692,11 @@ def main() -> int:
                          f"{QWEN_UD} = Qwen3.8-Flash-Next in unsloth's UD-IQ2_XS GGUF (~81 GB with its vision tower; the same as --model "
                          "qwen-ud-iq2_xs)")
     ap.add_argument("--qwen4moe-quant", metavar="QUANT",
-                    help=f"{QWEN4_SHOWN}'s files: one of unsloth's {len(Q4S.OFFERED)} GGUF quants, by its name "
+                    help=f"{QWEN4_SHOWN}'s files: one of the offered quants, by its name "
                          f"({Q4S.OFFERED[0]} ... {Q4S.DEFAULT_QUANT} ... {Q4S.OFFERED[-1]}; the same as --model "
-                         f"{Q4S.setup_id(Q4S.DEFAULT_QUANT)}); not given: the largest whose main file fits this PC's "
-                         "GPUs with room for the context is suggested")
+                         f"{Q4S.setup_id(Q4S.DEFAULT_QUANT)}); not given: the quant that fits this PC "
+                         "(the FITQ quant where it runs, else the largest GGUF whose main file "
+                         "fits this PC's GPUs with room for the context) is suggested")
     ap.add_argument("--qwen4moe-kv", metavar="FORMAT",
                     help=f"{QWEN4_SHOWN}'s attention cache: q8 / int8 = Q8_0 rows (the default, about half the "
                          "memory of F16), f16 = F16 rows (the sharper cache)")

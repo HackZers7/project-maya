@@ -1802,6 +1802,83 @@ thinking off and on pooled, fitted on UD-Q4_K_XL; `fit`'s own pick (the layer wh
 prompts best, 17) still refused 88% of 25 held-out prompts at scale 1 and 12% at 1.5, so the layer and the scale came
 from measured refusal rates, not from the separation score.
 
+## Qwen4-35B-A3B (`maya-qwen4moe`)
+
+Engine flags and environment switches for Qwen4-35B-A3B on the GPU backends (NVIDIA CUDA and AMD HIP; a CPU-only
+start ignores the GPU flags with one stderr line). The setup writes `--gpus`, `--reserve-gb` and `--drafting` for
+you; the rest can be added to the config's `args` or `env`.
+
+| Setting | Default | |
+| --- | --- | --- |
+| `--tp N` | 1 (off) | tensor parallelism across N GPUs: shards Gated DeltaNet / attention heads and the MoE experts (needs a CUDA or HIP build) |
+| `MAYA_Q4_TP_EP` | unset | `1`: with `--tp`, use the legacy expert-parallel MoE layout instead of MoE tensor parallelism |
+| `MAYA_Q4_NO_TP_AR2` | unset | `1`: disable the fused two-GPU tensor-parallel all-reduce |
+| `--kv-streaming auto\|on\|off` | `auto` | keeps a sliding window of the KV cache in VRAM and older pages in pinned host RAM; `auto` turns it on at 64K+ context, or from 8K when a single GPU spills experts to RAM |
+| `--kv-resident N` | 0 (automatic) | positions of each sequence's KV cache kept in VRAM when streaming (0 picks 32K, or 8K for the single-GPU spill case) |
+| `--direct`, `--no-direct` | off | unbuffered (`O_DIRECT`) SSD reads for drive-tier experts; `MAYA_Q4_DIRECT_IO=1` is the environment form |
+| `--adapt-every N`, `--adapt-swaps K` | 32, 8 | hot-cache promotion: every N tokens, swap up to K of the hottest RAM/SSD experts into VRAM (`0` turns it off) |
+| `--no-promote` | off | turns hot-cache expert promotion off (`MAYA_Q4_NO_PROMO=1` does the same) |
+| `--pcie-share F` | 1.0 | fraction (0 to 1) of non-VRAM experts fetched over PCIe rather than computed on the CPU lane |
+| `--draft-model FILE`, `--dflash FILE` | none | an external draft model or DFlash / hidden-state tap drafter GGUF beside MTP drafting |
+| `MAYA_Q4_NO_HELPER` | unset | `1`: keep overflow experts on device 0 instead of using the other selected GPUs as helper devices |
+| `MAYA_Q4_HOST_ROUTE` | unset | `1`: run expert routing on the host instead of the GPU's fused router-selection kernel |
+| `MAYA_Q4_NO_HC_FUSE` | unset | `1`: disable the fused hyper-connection kernel |
+| `MAYA_Q4_NO_MOE_DMA` | unset | `1`: disable the batched DMA gather of RAM-resident experts during prefill |
+| `MAYA_Q4_POOL_SPIN_US` | 50 | microseconds (0 to 1,000,000) that the CPU worker pool spins before sleeping (`0`: sleep at once) |
+
+The server's `INFO` line reports `kv_streaming`, `kv_resident` and `kv_host_gb`, and the Monitor shows the KV window
+and any helper GPUs beside the main device.
+
+In the Docker image, `docker/start.py` keeps the managed `qwen4-35b-a3b` configuration refreshed at every start
+from these container environment knobs (the image pins unsloth's `UD-Q5_K_XL`):
+
+| Container knob | Default | |
+| --- | --- | --- |
+| `MAYA_QWEN4_GPUS` | `1` | comma-separated card indices (`nvidia-smi` numbering); the first card is device 0 unless `--tp` shards across them |
+| `MAYA_QWEN4_TP` | `1` | `--tp N` across N of those cards |
+| `MAYA_QWEN4_CONTEXT` | `262144` | `--max-context` in tokens |
+| `MAYA_QWEN4_KV` | `q8` | KV cache format: `q8` or `f16` |
+| `MAYA_QWEN4_KV_STREAMING` | `on` | `--kv-streaming on\|off\|auto` |
+| `MAYA_QWEN4_KV_RESIDENT` | `32768` | `--kv-resident N` (`auto`, `0` or empty leaves the sizing to the engine) |
+| `MAYA_QWEN4_CPU_THREADS` | unset | `--cpu-threads N` for the CPU expert lane (empty: the engine's calibrated pick) |
+| `MAYA_QWEN4_PREFILL` | unset | `--prefill N` prompt chunk (empty or `auto`: the engine's calibrated pick) |
+| `MAYA_QWEN4_VISION` | `F16` | `mmproj-<TYPE>.gguf` at the model tree's root (`F16`, `BF16` or `F32`); `MAYA_VISION=no` reads text only |
+| `MAYA_QWEN4_ABLATE` | `off` | `on`: load the refusal direction for every request (a request's `ablate` still overrides) |
+| `MAYA_QWEN4_LORA` | `off` | `on`: load the pinned output-head LoRA adapter for every request (see below) |
+
+## LoRA per request (`lora`, Qwen4)
+
+A lora adapter on the output head can be switched on and off per request, like the refusal direction above: the engine
+loads it once (`--lora FILE --lora-default off`) and each request says whether its passes take it. The name is
+`"lora": true` or `false` on the same APIs as `ablate`; a request that leaves it out takes the model's default (the
+config's `lora.default`). Off by default everywhere.
+
+Today this is Qwen4-35B-A3B's (`maya-qwen4moe`, on its CPU, CUDA, HIP and SYCL backends) and one adapter family:
+v1 reads llama.cpp's adapter GGUF (`general.type` `adapter`, `adapter.type` `lora`, the pair
+`output.weight.lora_a` / `output.weight.lora_b`) and applies adapters that touch `output.weight` only - LPFchan's
+`Qwen4-35B-A3B-Multilingual-Fix-LoRA` (rank 37, the multilingual fix) is one; any other tensor in the file is refused
+at load. The correction runs beside the output projection on every path - the token, the verify windows, the prompt
+chunks and the batched rows of `--parallel` - as `logits += scale * B (A x)` with `scale = adapter.lora.alpha /
+rank` (1 without the key), on the CPU in the reference's head and on the GPU backends as plain f32 matrix products in
+the tail, per vocab slice on a tensor-parallel head. The MTP drafter only proposes and its head is not adapted, as
+with steering: the trunk that checks every draft runs adapted. The adapter composes with the refusal direction and
+the control vector (independent epilogues; a conversation's cache is keyed on the three together, so a change starts
+it over).
+
+How it runs: the engine says `INFO lora=1 lora_default=N` when an adapter is loaded. A request with the adapter on
+carries `lora=1` on its engine line; one with it off carries nothing, so its line and its answer are the stock
+model's. No setup downloads an adapter: the file is placed in the models folder by hand - the container's
+`MAYA_QWEN4_LORA=on` expects it at `<models>/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA/
+qwen4-35b-a3b-multilingual-fix.gguf` and checks its sha256 against the pin in `docker/start.py`, exiting with a clear
+message when the file is missing or another version. The knob is strictly `off` or `on` - it names no path. The
+Models page shows no switch without a file on disk.
+
+| Setting | Default | |
+| --- | --- | --- |
+| `lora` (request field) | the model's default | `true` / `false`; `true` needs a loaded adapter (else a 400) |
+| `--lora-default on\|off` (engine) | on (the startup flag) | off: loaded, taken only for requests with `lora=1` |
+| `MAYA_QWEN4_LORA` (container) | off | on: the pinned adapter loaded, the page default on |
+
 ## Model load options per request (`load-options`)
 
 A request can steer how its model is *loaded* - the engine's environment and whether the vision tower is on - with one

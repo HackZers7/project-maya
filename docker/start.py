@@ -15,10 +15,10 @@ load balancer drives them. Loading a different installed model than the running 
 switches the server to it (a 503 + Retry-After answers while it restarts into that model).
 
 MAYA_MODEL is the model the server starts with and the bare /models/load (no name) loads:
-"glm-5.3-flash" (GLM's Maya-M quant) or "hy4-flash" (Tencent's Hy4-Flash, AngelSlim's
-Q4_K_M). Only one model runs at a time (both cards are needed by either); switching no
-longer needs a container recreate - /models/load with the other model's name does it.
-Both models' configurations are kept in /state and refreshed from MAYA_* at every start,
+"glm-5.3-flash" (GLM's Maya-M quant), "hy4-flash" (Tencent's Hy4-Flash, AngelSlim's Q4_K_M) or
+"qwen4-35b-a3b" (Qwen4-35B-A3B, unsloth's UD-Q5_K_XL). Only one model runs at a time; switching
+no longer needs a container recreate - /models/load with the other model's name does it.
+All models' configurations are kept in /state and refreshed from MAYA_* at every start,
 so a runtime switch always lands on a current configuration.
 
 The server and its engine run in a session of their own, so a docker stop reaches the whole
@@ -27,6 +27,7 @@ be stopped (the engine then saves its state and exits cleanly). This script runs
 it stays up until the tree is gone, so the engine finishes saving its state instead of
 being SIGKILLed mid-save.
 """
+import hashlib
 import json
 import os
 import re
@@ -87,7 +88,41 @@ DEFAULTS = {
     "MAYA_HY4_SLOT_GB": "64",              # the folder's slots' total size, GB (the engine's 16; GLM's 64)
     "MAYA_HY4_SLOT_DIR": "/data/slots-hy4",  # the slots folder (mounted from ./data/slots-hy4; empty: the
                                            # engine's default <pack>/slots, beside the GGUF shards)
-    "MAYA_MODEL": "glm-5.3-flash",         # the default model: "glm-5.3-flash" or "hy4-flash"
+    "MAYA_QWEN4_GPUS": "1",                # the card(s) maya-qwen4moe computes on, as nvidia-smi numbers them
+                                           # (1 = the RTX 5090 here; the 3090 cannot hold the 27.5 GB resident
+                                           # model). The engine's backend uses the first listed card unless
+                                           # MAYA_QWEN4_TP > 1 shards the model across them
+    "MAYA_QWEN4_TP": "1",                  # tensor parallel across N of these cards (2 = both compute, evenly
+                                           # sharded - a much slower partner drags every step, so on the
+                                           # 3090+5090 pair 1 wins; kept for A/B measurements)
+    "MAYA_QWEN4_CONTEXT": "262144",        # the context, in tokens: the q8 KV at 256K is ~3.1 GB, which the
+                                           # 5090 holds beside the fully resident model
+    "MAYA_QWEN4_KV": "q8",                 # the KV cache format: "q8" (int8) or "f16"
+    "MAYA_QWEN4_KV_STREAMING": "on",       # "on": the KV past the resident window lives in pinned RAM, like
+                                           # GLM's MAYA_KV_STREAMING; "off": all of the KV in VRAM; "auto":
+                                           # the engine decides
+    "MAYA_QWEN4_KV_RESIDENT": "32768",     # the VRAM KV window, in context positions ("auto"/0/empty: the
+                                           # engine's own sizing)
+    "MAYA_QWEN4_CPU_THREADS": "",          # the CPU lane's worker threads ("" : the engine's calibrated pick)
+    "MAYA_QWEN4_PREFILL": "",              # the prompt chunk (--prefill, accepted under GLM's spelling by the
+                                           # engine): a number pins it; "" / "auto" leaves the flag out, so the
+                                           # engine uses its calibrated pick (its calibration store, else the
+                                           # backend's default). GLM's 16384 was measured for GLM on this split,
+                                           # not for Qwen4 - a number here is an A/B experiment, not a copy
+    "MAYA_QWEN4_ABLATE": "off",            # "on": the refusal direction the setup downloaded projects out of
+                                           # the streams for every request (per-request ablate: true/false
+                                           # still overrides); "off": the stock model
+    "MAYA_QWEN4_LORA": "off",              # "on": the lora adapter placed at
+                                           # <models>/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA/
+                                           # qwen4-35b-a3b-multilingual-fix.gguf runs on the output head for every
+                                           # request (per-request lora: true/false still overrides); "off": the
+                                           # stock model. No setup downloads it - the file is placed by hand, and
+                                           # its sha256 must match the pin below. on or off only: the knob names
+                                           # no path
+    "MAYA_QWEN4_VISION": "F16",            # the vision projector's file, mmproj-<TYPE>.gguf at the model tree's
+                                           # root: "F16" (the setup's default), "F32" (twice the RAM, ~1.8 GB, the
+                                           # sharper one) or "BF16"; MAYA_VISION=no still reads text only
+    "MAYA_MODEL": "glm-5.3-flash",         # the default model: "glm-5.3-flash", "hy4-flash" or "qwen4-35b-a3b"
 }
 env = {k: os.environ.setdefault(k, v) for k, v in DEFAULTS.items()}
 # the per-model KV windows must not reach the engines raw: MAYA_GLM_KV_RESIDENT is also the
@@ -243,6 +278,189 @@ def manage_hy4(cfg: str) -> None:
         json.dump(c, f, indent=1)
 
 
+def manage_qwen4(cfg: str) -> None:
+    """Qwen4-35B-A3B (unsloth's UD-Q5_K_XL): configuration managed at every start, like GLM's and
+    Hy4's. The engine is maya-qwen4moe (built into the image by the qwen4 build stage); the GGUF
+    files are read in place, the engram table from the quant's own second part, the vision tower
+    (mmproj-F16.gguf at the tree's root) runs on the CPU inside the engine. The kept config's file
+    name is the name the model management API shows and accepts (serve/model_api.py: maya-<name>.json
+    -> "<name>"), so a load or a switch names the model "qwen4-35b-a3b".
+
+    The knobs' refresh below mirrors what the setup writes, so a runtime switch always lands on the
+    current MAYA_QWEN4_* set: the cards (the config's "gpu" list reaches the engine through
+    CUDA_VISIBLE_DEVICES, so the first listed card is its device 0), the tensor-parallel width,
+    the context, the KV format and the streaming pair (a window of kv-resident positions in VRAM,
+    the rest of the KV in pinned RAM - GLM's MAYA_KV_STREAMING/MAYA_KV_RESIDENT model), the CPU
+    lane's threads, pictures (--mmproj) and the refusal direction (--ablate, the file the setup
+    downloaded into the model tree's refusal-directions/ folder, off by default in the image and
+    pinned on or off by MAYA_QWEN4_ABLATE like MAYA_ABLATE pins GLM's). idle_unload_s is the
+    inactivity timeout after which the model unloads itself (MAYA_IDLE_UNLOAD_S)."""
+    q4_root = "/models/unsloth/Qwen4-35B-A3B-GGUF"
+    # the lora adapter MAYA_QWEN4_LORA=on pins: v3.2 of LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA, placed in
+    # the models mount by hand (no setup downloads it). A file of another version fails the entrypoint.
+    lora_sha256 = "b126f7b39ce909caab34ba9ab9eb5eb5d69d360bbd56f5367326f49e48979554"
+    quant = "UD-Q5_K_XL"    # the quant folder of the GGUF tree that runs (the one on this machine)
+    quant_dir = os.path.join(q4_root, quant)
+    if not os.path.isdir(quant_dir):
+        if env["MAYA_MODEL"] == "qwen4-35b-a3b":
+            sys.exit(f"[entrypoint] MAYA_MODEL=qwen4-35b-a3b, but {quant_dir} does not exist - the UD-Q5_K_XL "
+                     "set must be there: the two GGUF shards (the model, and the n-gram table) and "
+                     "mmproj-F16.gguf at the tree's root")
+        say(f"[entrypoint] note: {quant_dir} does not exist - the Qwen4 configuration is not managed;"
+            "\n[entrypoint]       a /models/load naming qwen4-35b-a3b will fail until the set is mounted")
+        return
+
+    if os.path.isfile(cfg):
+        # the kept configuration embeds its quant (the --model shard path, the calibration file),
+        # so a pinned-quant switch rewrites it, not just the flags below: a config naming another
+        # quant's folder is moved aside (its quant in the name, not maya-*.json - hidden from the
+        # model API's glob) and the setup below writes the pinned quant's configuration
+        try:
+            with open(cfg) as f:
+                kept = json.load(f)
+            kept_args = [str(x) for x in (kept.get("args") or [])]
+            kept_model = kept_args[kept_args.index("--model") + 1] if "--model" in kept_args[:-1] else ""
+            kept_quant = str((kept.get("installer") or {}).get("quant") or "old")
+        except (OSError, ValueError, json.JSONDecodeError):
+            kept_model, kept_quant = "", "old"
+        if not str(kept_model).startswith(quant_dir + os.sep):
+            aside = os.path.join(STATE, f"maya-qwen4-{kept_quant.lower()}.json.bak")
+            os.replace(cfg, aside)
+            say(f"[entrypoint] the kept Qwen4 configuration is {kept_quant}'s, not {quant}'s: aside as {aside};")
+            say("[entrypoint]              the setup below rewrites it for the pinned quant")
+
+    if not os.path.isfile(cfg):
+        say(f"[entrypoint] no Qwen4 configuration in {STATE}: writing it (the maya-qwen4moe engine is in the\n"
+            "[entrypoint] image; the GGUF files are read in place, nothing is converted or packed)")
+        # --models-dir "$Q4_ROOT": what the setup downloads (the refusal direction) lands in the
+        # mounted GGUF tree, not the container. The drafting stays "auto": the engine measures at
+        # its first start whether the MTP block pays and keeps the result.
+        setup_args = ["--model", "Qwen4-35B-A3B",
+                      "--qwen4moe-quant", quant,
+                      "--model-dir", q4_root,
+                      "--models-dir", q4_root,
+                      "--gpus", env["MAYA_QWEN4_GPUS"],
+                      "--context", env["MAYA_QWEN4_CONTEXT"],
+                      "--qwen4moe-kv", env["MAYA_QWEN4_KV"],
+                      "--host", "0.0.0.0",
+                      "--port", env["MAYA_PORT"]]
+        if env["MAYA_VISION"] != "yes":
+            setup_args.append("--no-vision")
+        run_setup(setup_args)
+        written = os.path.join(ROOT, "maya-qwen4-ud-q5_k_xl.json")
+        if not os.path.isfile(written):
+            sys.exit(f"[entrypoint] the setup finished without {written} - its output above says why")
+        shutil.copy(written, cfg)
+        say(f"[entrypoint] configuration kept in {cfg}")
+
+    with open(cfg) as f:
+        c = json.load(f)
+    c["idle_unload_s"] = int(env["MAYA_IDLE_UNLOAD_S"] or 0)
+    gpus = [int(g) for g in env["MAYA_QWEN4_GPUS"].split(",") if g.strip()]
+    c["gpu"] = gpus
+    args = [str(x) for x in (c.get("args") or [])]
+    args = set_flag(args, "--max-context", int(env["MAYA_QWEN4_CONTEXT"]))
+    args = set_flag(args, "--kv", env["MAYA_QWEN4_KV"])
+    # the KV streaming pair, GLM's model: a window of kv-resident positions in VRAM, the rest of
+    # the KV in pinned RAM (the ported engine's --kv-streaming/--kv-resident; the setup does not
+    # write them yet, so they are pinned here at every start)
+    streaming = env["MAYA_QWEN4_KV_STREAMING"].strip().lower()
+    if streaming in ("on", "auto", "off"):
+        args = set_flag(args, "--kv-streaming", streaming)
+    resident = env["MAYA_QWEN4_KV_RESIDENT"].strip().lower()
+    if resident in ("", "auto", "0", "off"):
+        args = set_flag(args, "--kv-resident")
+    else:
+        args = set_flag(args, "--kv-resident", int(resident))
+    tp = int(env["MAYA_QWEN4_TP"] or 1)
+    args = set_flag(args, "--tp") if tp <= 1 else set_flag(args, "--tp", tp)
+    args = set_flag(args, "--gpus", ",".join(str(g) for g in gpus)) if len(gpus) > 1 else set_flag(args, "--gpus")
+    if env["MAYA_QWEN4_CPU_THREADS"]:
+        args = set_flag(args, "--cpu-threads", int(env["MAYA_QWEN4_CPU_THREADS"]))
+    else:
+        args = set_flag(args, "--cpu-threads")
+    # the prompt chunk, like GLM's --prefill (the engine accepts that spelling as its own --prefill-chunk's
+    # alias): a number pins it, "" / "auto" leaves the flag out so the engine's calibrated pick is used -
+    # pinning "auto" would instead force the engine's hardcoded 512 over the calibration
+    chunk = env["MAYA_QWEN4_PREFILL"].strip()
+    if chunk and chunk.lower() not in ("auto", "0", "off"):
+        args = set_flag(args, "--prefill", int(chunk))
+    else:
+        args = set_flag(args, "--prefill")
+    # pictures: the engine reads the vision tower on the CPU (--mmproj), the shared MAYA_VISION
+    # switch turns it on and off like GLM's and Hy4's; MAYA_QWEN4_VISION picks the projector
+    # file's type at the model tree's root (mmproj-F16.gguf the default)
+    v = env["MAYA_QWEN4_VISION"].strip().upper()
+    if v not in ("F16", "BF16", "F32"):
+        if v:
+            say(f"[entrypoint] note: MAYA_QWEN4_VISION={env['MAYA_QWEN4_VISION']!r} is not F16/BF16/F32 - F16 used")
+        v = "F16"
+    mmproj = os.path.join(q4_root, f"mmproj-{v}.gguf")
+    if env["MAYA_VISION"] == "yes":
+        if os.path.isfile(mmproj):
+            args = set_flag(args, "--mmproj", mmproj)
+        else:
+            args = set_flag(args, "--mmproj")
+            say("[entrypoint] note: MAYA_VISION=yes, but the mmproj file is missing from the model tree"
+                "\n[entrypoint]       - the model reads text only")
+    else:
+        args = set_flag(args, "--mmproj")
+    # the refusal direction, pinned like GLM's MAYA_ABLATE: "on" makes it the page default, so
+    # every request that leaves `ablate` out projects it (the server sends the engine ablate=1;
+    # a request's ablate: false sends nothing and the engine's --ablate-default off keeps the
+    # stock answer - the server never sends ablate=0, so the engine default stays off)
+    for k in ("--ablate", "--ablate-default"):
+        args = set_flag(args, k)
+    c.pop("ablate", None)
+    a = env["MAYA_QWEN4_ABLATE"].strip()
+    if a and a.lower() not in ("off", "no", "0", "false"):
+        vec = a
+        if a.lower() in ("on", "yes", "1", "true"):
+            vec = os.path.join(q4_root, "refusal-directions", "Qwen4-35B-A3B-refusal-direction.gguf")
+        if not os.path.isfile(vec):
+            sys.exit(f"entrypoint: MAYA_QWEN4_ABLATE={a}: {vec} is not there - the setup downloads the "
+                     "direction into the model tree, or set MAYA_QWEN4_ABLATE=off; the engine would "
+                     "run the stock model silently")
+        args = set_flag(args, "--ablate", vec)
+        args = set_flag(args, "--ablate-default", "off")
+        c["ablate"] = {"file": vec, "model": "Qwen4-35B-A3B", "default": True}
+        say(f"[entrypoint] Qwen4 ablation on: {vec}")
+    # the lora adapter, pinned like the refusal direction above: "on" makes it the page default, so
+    # every request that leaves `lora` out takes it (the server sends the engine lora=1; a request's
+    # lora: false sends nothing and the engine's --lora-default off keeps the stock model - the
+    # server never sends lora=0, so the engine default stays off). The file is not downloaded by
+    # any setup: it is placed in the models mount by hand, and "on" checks its sha256 against the pin
+    for k in ("--lora", "--lora-default"):
+        args = set_flag(args, k)
+    c.pop("lora", None)
+    l = env["MAYA_QWEN4_LORA"].strip()
+    if l and l.lower() not in ("off", "no", "0", "false", "on", "yes", "1", "true"):
+        sys.exit(f"[entrypoint] MAYA_QWEN4_LORA={l}: on or off is needed - the knob does not name a file (the "
+                 "adapter is placed in the models mount by hand)")
+    if l and l.lower() in ("on", "yes", "1", "true"):
+        ada = os.path.join(os.path.dirname(os.path.dirname(q4_root)), "LPFchan",
+                           "Qwen4-35B-A3B-Multilingual-Fix-LoRA", "qwen4-35b-a3b-multilingual-fix.gguf")
+        if not os.path.isfile(ada):
+            sys.exit(f"[entrypoint] MAYA_QWEN4_LORA=on, but {ada} is not there - place the adapter file in "
+                     "the models mount by hand (LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA), or set "
+                     "MAYA_QWEN4_LORA=off; the engine would run the stock model silently")
+        digest = hashlib.sha256()
+        with open(ada, "rb") as f:
+            for piece in iter(lambda: f.read(1 << 20), b""):
+                digest.update(piece)
+        if digest.hexdigest() != lora_sha256:
+            sys.exit(f"[entrypoint] MAYA_QWEN4_LORA=on, but {ada}'s sha256 is {digest.hexdigest()}, not the "
+                     f"pinned {lora_sha256} - the adapter is another version: check it and update the pin in "
+                     "docker/start.py, or set MAYA_QWEN4_LORA=off")
+        args = set_flag(args, "--lora", ada)
+        args = set_flag(args, "--lora-default", "off")
+        c["lora"] = {"file": ada, "model": "Qwen4-35B-A3B", "default": True}
+        say(f"[entrypoint] Qwen4 lora on: {ada}")
+    c["args"] = args
+    with open(cfg, "w") as f:
+        json.dump(c, f, indent=1)
+
+
 def manage_glm(cfg: str) -> None:
     """GLM-5.3-Flash (the default): configuration managed at every start. The kept config's
     file name is the name the model management API shows and accepts (serve/model_api.py:
@@ -260,9 +478,9 @@ def manage_glm(cfg: str) -> None:
                 pass
             sys.exit(f"[entrypoint] MAYA_MODEL=glm-5.3-flash, but {quant_dir} does not exist;"
                      f" the folders of the GGUF tree: {listing or 'unreadable'}")
-        if env["MAYA_MODEL"] != "hy4-flash":
-            sys.exit(f"[entrypoint] MAYA_MODEL={env['MAYA_MODEL']} is neither glm-5.3-flash nor hy4-flash, "
-                     f"and {quant_dir} does not exist")
+        if env["MAYA_MODEL"] not in ("hy4-flash", "qwen4-35b-a3b"):
+            sys.exit(f"[entrypoint] MAYA_MODEL={env['MAYA_MODEL']} is neither glm-5.3-flash, hy4-flash nor "
+                     f"qwen4-35b-a3b, and {quant_dir} does not exist")
         say(f"[entrypoint] note: {quant_dir} does not exist - the GLM configuration is not managed;"
             "\n[entrypoint]       a /models/load naming glm-5.3-flash will fail until it is mounted")
         return
@@ -425,13 +643,17 @@ def main() -> int:
 
     glm_cfg = os.path.join(STATE, "maya-glm-5.3-flash.json")
     hy4_cfg = os.path.join(STATE, "maya-hy4-flash.json")
+    q4_cfg = os.path.join(STATE, "maya-qwen4-35b-a3b.json")
     manage_hy4(hy4_cfg)
     manage_glm(glm_cfg)
+    manage_qwen4(q4_cfg)
 
     # the config the server starts with: MAYA_MODEL is the default model. START_ARGS: the
     # default model's own extra start flags
     if env["MAYA_MODEL"] == "hy4-flash":
         cfg, start_args = hy4_cfg, []          # maya-hy4 serves one request at a time
+    elif env["MAYA_MODEL"] == "qwen4-35b-a3b":
+        cfg, start_args = q4_cfg, []           # maya-qwen4moe takes its concurrency in the config's args
     else:
         cfg, start_args = glm_cfg, ["--parallel", env["MAYA_PARALLEL"]]
     return start_server(cfg, start_args)
