@@ -2378,11 +2378,13 @@ PACK_MARKS = ("sources.json", "tensors.txt", "mm3.txt", "ds4.txt", "hy4.txt", "n
 
 
 def models_dirs(root: Path) -> list:
-    """The folders the setup downloaded into: each config's, and the setup's own (Maya-data/models beside the project)
-    - not the home folder, nor one the project is in."""
+    """The folders the setup downloaded into: each config's, the setup's own (Maya-data/models beside the project),
+    and any MAYA_MODELS_DIRS (os.pathsep-separated, e.g. the container's /models mount) - not the home folder,
+    nor one the project is in."""
     project, home = _res(root), Path.home().resolve()
     found = [_res((read(p).get("installer") or {}).get("models_dir")) for p in config_paths(root)]
     found.append(_res(Path(root).parent / "Maya-data" / "models"))
+    found += [_res(Path(d)) for d in os.environ.get("MAYA_MODELS_DIRS", "").split(os.pathsep) if d.strip()]
     out = []
     for d in found:
         if d is None or d in out or not d.is_dir() or _within(home, d) or (project and _within(project, d)):

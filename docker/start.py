@@ -125,6 +125,8 @@ DEFAULTS = {
                                            # root: "F16" (the setup's default), "F32" (twice the RAM, ~1.8 GB, the
                                            # sharper one) or "BF16"; MAYA_VISION=no still reads text only
     "MAYA_MODEL": "glm-5.3-flash",         # the default model: "glm-5.3-flash", "hy4-flash" or "qwen4-35b-a3b"
+    "MAYA_MODELS_DIRS": "/models",         # the mounted models root: lets runtime LoRA paths reach adapters placed
+                                           # beside the model trees (<models>/<owner>/<repo>/...), not only inside one
 }
 env = {k: os.environ.setdefault(k, v) for k, v in DEFAULTS.items()}
 # the per-model KV windows must not reach the engines raw: MAYA_GLM_KV_RESIDENT is also the

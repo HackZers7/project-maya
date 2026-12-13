@@ -1837,7 +1837,9 @@ slot) without reloading the base model. The path must be an existing `.gguf` ins
 anything outside it (or through an escaping symlink) is a 400, and a file the engine refuses leaves the previous
 adapter active (422). A later `"lora": true` uses whichever adapter is in the slot. Runtime swaps live in memory
 only: the config and `MAYA_QWEN4_LORA` are untouched, and a restart returns to the startup setting. The same choice
-is available as `lora` inside `load-options` (below).
+is available as `lora` inside `load-options` (below). Besides each config's `installer.models_dir`, the container
+allows the `/models` mount (`MAYA_MODELS_DIRS`), so adapters placed beside the model trees
+(`models/<owner>/<repo>/file.gguf`) resolve too.
 
 | Setting | Default | |
 | --- | --- | --- |
@@ -1845,6 +1847,7 @@ is available as `lora` inside `load-options` (below).
 | `load-options.lora` | none | `true` / `false` / `"<path>.gguf"` / `""`; hot-swaps when no other option needs a reload |
 | `--lora-default on\|off` (engine) | on (the startup flag) | off: loaded, taken only for requests with `lora=1` |
 | `MAYA_QWEN4_LORA` (container) | off | on: the pinned adapter loaded, the page default on |
+| `MAYA_MODELS_DIRS` (env) | `/models` in the container, unset elsewhere | extra models folders (`os.pathsep`-separated) allowed for runtime LoRA paths and the Models page's folder scan |
 
 ## Model load options per request (`load-options`)
 
