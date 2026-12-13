@@ -6,7 +6,7 @@
 // rotate_half rotary embedding, softmax attention, tanh GELU, the 2x2 merger).
 //
 // Tests for the Qwen3-VL vision tower (src/qwen4moe/q4_vision.cpp) and the mmproj loader (q4_mmproj.cpp).
-//   resize   smart_resize at edge sizes (half to even, the 8..4096-token budget, extreme aspect ratios, tiny and huge
+//   resize   smart_resize at edge sizes (half to even, the 8..8192-token budget, extreme aspect ratios, tiny and huge
 //            pictures) against a float32 emulation of mtmd's arithmetic; the video sizing and the grid snap
 //   bicubic  the Pillow-compatible resampler against the direct (double) two-pass formula: within one level, mostly
 //            exact; one-pass cases, constant pictures, the copy, the size limits
@@ -752,15 +752,15 @@ struct rs_case {
 
 void part_resize() {
     // expected sizes from a float32 emulation of calc_size_preserved_ratio (numpy: rint for round half to even)
-    const int32_t F32_ = 32, MN = 8 * 32 * 32, MX = 4096 * 32 * 32;
+    const int32_t F32_ = 32, MN = 8 * 32 * 32, MX = 8192 * 32 * 32;
     const rs_case std_cases[] = {
         { 1, 1, 96, 96 },           { 16, 15, 96, 96 },         { 48, 80, 96, 128 },      { 112, 144, 128, 128 },
         { 32, 32, 96, 96 },         { 33, 33, 96, 96 },         { 64, 128, 64, 128 },     { 90, 90, 96, 96 },
         { 91, 91, 96, 96 },         { 96, 96, 96, 96 },         { 640, 480, 640, 480 },   { 1024, 768, 1024, 768 },
-        { 1920, 1080, 1920, 1088 }, { 2048, 2048, 2048, 2048 }, { 2049, 2047, 2048, 2048 }, { 4000, 3000, 2336, 1760 },
-        { 8000, 6000, 2336, 1760 }, { 1, 10000, 32, 9984 },     { 10000, 1, 9984, 32 },   { 4000, 100, 4000, 96 },
+        { 1920, 1080, 1920, 1088 }, { 2048, 2048, 2048, 2048 }, { 2049, 2047, 2048, 2048 }, { 4000, 3000, 3328, 2496 },
+        { 8000, 6000, 3328, 2496 }, { 1, 10000, 32, 9984 },     { 10000, 1, 9984, 32 },   { 4000, 100, 4000, 96 },
         { 100, 4000, 96, 4000 },    { 2047, 2049, 2048, 2048 }, { 65535, 3, 65536, 32 },  { 3, 65535, 32, 65536 },
-        { 12345, 6789, 2752, 1504 },
+        { 12345, 6789, 3904, 2144 },
     };
     int n = 0;
     for (const rs_case & c : std_cases) {
@@ -768,7 +768,7 @@ void part_resize() {
         CHECKF(r.width == c.ew && r.height == c.eh, "%dx%d -> %dx%d, expected %dx%d", c.w, c.h, r.width, r.height,
                c.ew, c.eh);
         const int64_t tok = (int64_t) (r.width / 32) * (r.height / 32);
-        CHECKF(r.width % 32 == 0 && r.height % 32 == 0 && tok >= 8 && tok <= 4096, "%dx%d -> %dx%d (%lld tokens)", c.w,
+        CHECKF(r.width % 32 == 0 && r.height % 32 == 0 && tok >= 8 && tok <= 8192, "%dx%d -> %dx%d (%lld tokens)", c.w,
                c.h, r.width, r.height, (long long) tok);
         ++n;
     }
@@ -1127,7 +1127,7 @@ void part_mmproj() {
         CHECK(h.patch_size == 2 && h.n_merge == 2 && h.factor() == 4 && h.n_pos_side == 4);
         CHECK(h.n_mm_hidden == 128 && h.n_out == 48 && h.n_deepstack == 0 && h.n_mmproj_embd() == 48);
         CHECK(h.eps == 1e-6f && h.image_mean[1] == k_mean[1] && h.image_std[2] == k_std[2]);
-        CHECK(h.image_min_pixels == 8 * 16 && h.image_max_pixels == 4096 * 16);
+        CHECK(h.image_min_pixels == 8 * 16 && h.image_max_pixels == 8192 * 16);
         CHECK(mp->w().layers.size() == 2 && mp->w().post_ln_w && !mp->w().pre_ln_w);
         CHECK(mp->describe().size() >= 3 && mp->type_summary().find("f32") != std::string::npos);
         for (const std::string & l : mp->describe()) {
@@ -1152,14 +1152,16 @@ void part_mmproj() {
         s.max_pixels = 5000;
         const std::string p = save_tiny(make_tiny(s));
         const auto        a = q4::mmproj::load(p);
-        CHECK(a->hp().image_min_pixels == 8 * 16 && a->hp().image_max_pixels == 4096 * 16);
+        CHECK(a->hp().image_min_pixels == 8 * 16 && a->hp().image_max_pixels == 8192 * 16);
         q4::mmproj_options o;
         o.image_min_tokens = 10;
         const auto b       = q4::mmproj::load(p, o);
-        CHECK(b->hp().image_min_pixels == 160 && b->hp().image_max_pixels == 4096 * 16);
+        CHECK(b->hp().image_min_pixels == 160 && b->hp().image_max_pixels == 8192 * 16);
         o.image_max_tokens = 100;
         const auto c       = q4::mmproj::load(p, o);
         CHECK(c->hp().image_min_pixels == 160 && c->hp().image_max_pixels == 1600);
+        o.image_min_tokens = 200;
+        CHECK(!refusal([&] { q4::mmproj::load(p, o); }).empty());
     }
     // deepstack: refused with or without a text model (a Qwen3-VL deepstack mmproj is 48 * (1 + 1) = 96 wide)
     {
@@ -1262,7 +1264,7 @@ void part_tower() {
     const auto        mp = q4::mmproj::load(save_tiny(M));
     q4::vision_tower  on(*mp, vopts(2, true));
     q4::vision_tower  off(*mp, vopts(2, false));
-    CHECK(on.factor() == 4 && on.n_threads() == 2 && on.max_rows() == 16384);
+    CHECK(on.factor() == 4 && on.n_threads() == 2 && on.max_rows() == 32768);
 
     // 16 x 12 pixels: an 8 x 6 patch grid (the 4 x 4 table interpolated), 4 x 3 rows
     const q4::rgb_image a = make_rgb(16, 12, 11), b = make_rgb(16, 12, 12);
@@ -1424,7 +1426,7 @@ void part_tower() {
         const q4::rgb_image pr = on.prepare(d);
         CHECK(pr.width == 16 && pr.height == 12 && pr.rgb == q4::vision_resize_bicubic(d, 16, 12).rgb);
         CHECK(on.encode(pr).n_rows() == 12);
-        CHECK(on.target_size(2000, 1000) == q4::vision_smart_resize(2000, 1000, 4, 128, 65536));
+        CHECK(on.target_size(2000, 1000) == q4::vision_smart_resize(2000, 1000, 4, 8 * 16, 8192 * 16));
     }
     std::printf("tower: %.2f s\n", seconds_since(t0));
 }
@@ -2149,7 +2151,7 @@ void part_oracle() {
             CHECK(h.n_layer == 3 && h.n_embd == 48 && h.n_head == 2 && h.d_head == 24 && h.n_ff == 112);
             CHECK(h.patch_size == 4 && h.factor() == 8 && h.n_pos_side == 16 && h.n_out == n_embd && h.n_deepstack == 0);
             CHECK(std::fabs(h.image_mean[0] - 0.48145466f) < 1e-7f && std::fabs(h.image_std[2] - 0.27577711f) < 1e-7f);
-            CHECK(h.image_min_pixels == 8 * 64 && h.image_max_pixels == 4096 * 64);
+            CHECK(h.image_min_pixels == 8 * 64 && h.image_max_pixels == 8192 * 64);
             std::printf("oracle: %s loads with n_embd %u\n", tiny.c_str(), n_embd);
             for (const std::string & l : mp->describe()) {
                 std::printf("  %s\n", l.c_str());
@@ -2170,7 +2172,14 @@ void part_oracle() {
         return;
     }
 
-    q4::vision_tower tw(*mp, vopts(3));
+    // Maya's default budget keeps the 600 x 520 oracle case unscaled; the goldens below were written by libmtmd
+    // under its 4096-token cap, so the pixel-for-pixel comparison runs on a tower with that cap
+    CHECK(q4::vision_tower(*mp, vopts(3)).target_size(600, 520) == (q4::image_size{ 600, 520 }));
+    q4::mmproj_options mtmd_o;
+    mtmd_o.n_embd_text      = n_embd;
+    mtmd_o.image_max_tokens = 4096;
+    const auto mp_mtmd = q4::mmproj::load(tiny, mtmd_o);
+    q4::vision_tower tw(*mp_mtmd, vopts(3));
     // the sizes the cases document, from our smart_resize and grid snap alone
     {
         struct sz {

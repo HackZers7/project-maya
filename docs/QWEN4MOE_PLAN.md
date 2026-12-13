@@ -312,9 +312,9 @@ each step is one or more commits on it.
       maths. Weights are decoded row by row (2.4). Unit tests compare each formula with the dumped llama.cpp tensors:
       `hc_norm`, `hc_gate`, `hc_mixed`, `hc_inject`, `hc_combine`, `ple_embd`, `ple_gate`, `ple_conv_out`.
 - [ ] 3.1b The vision tower on the CPU. Preprocessing: bicubic smart_resize, rounding half to even, spatial merge 2,
-      8 to 4096 picture tokens by default; the mmproj's min/max-pixels keys (`clip.vision.image_min_pixels`,
-      `image_max_pixels`), when present, set the range. (mtmd's `--image-min-tokens` / `--image-max-tokens` override
-      both; 1.3b runs without them.) Tower: temporal merge, 2x2 spatial merge, learned position embeddings resized
+      8 to 8192 picture tokens by default (mtmd's 4096-token cap doubled so 4K screenshots keep their detail); the
+      mmproj's min/max-pixels keys (`clip.vision.image_min_pixels`, `image_max_pixels`) are ignored as in mtmd's
+      Qwen3-VL case, and `--image-min-tokens` / `--image-max-tokens` override either end. Tower: temporal merge, 2x2 spatial merge, learned position embeddings resized
       bilinearly with align-corners, LayerNorm, vision M-RoPE (four d_head/4 sections at base 10000), GELU FFN,
       merger. It matches 1.3b: nx and ny exactly, the embeddings within the manifest's bar.
 - [ ] 3.2 Matches the Step 1 oracles within the bars of section 5. F32 or F16 weights with an F32 cache: logits rel.

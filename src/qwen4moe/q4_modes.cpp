@@ -911,7 +911,10 @@ encode_image_result run_encode_image(const encode_image_options & o) {
     if (o.mmproj.empty()) {
         throw error("--encode-image needs --mmproj <file.gguf> (the model's vision projector)");
     }
-    std::unique_ptr<mmproj> mp = mmproj::load(o.mmproj);
+    mmproj_options mo;
+    mo.image_min_tokens      = o.image_min_tokens;
+    mo.image_max_tokens      = o.image_max_tokens;
+    std::unique_ptr<mmproj> mp = mmproj::load(o.mmproj, mo);
     vision_options          vo;
     vo.n_threads = o.n_threads;
     vision_tower tw(*mp, vo);

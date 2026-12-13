@@ -210,6 +210,8 @@ struct encode_image_options {
     int32_t     height = 0;
     std::string dump_image;       // the rows: nx * ny rows of n_embd float32, little endian ("" none)
     int         n_threads = 0;    // 0: std::thread::hardware_concurrency()
+    int32_t     image_min_tokens = 0;  // > 0: the pixel budget's lower end in tokens (default 8)
+    int32_t     image_max_tokens = 0;  // > 0: its upper end (default 8192)
 };
 
 struct encode_image_result {

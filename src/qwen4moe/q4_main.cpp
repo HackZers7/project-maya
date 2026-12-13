@@ -306,8 +306,10 @@ struct args {
     std::string encode_image;
     std::string dump_image;
     std::string mmproj;
-    int64_t     enc_width  = 0;
-    int64_t     enc_height = 0;
+    int64_t     enc_width        = 0;
+    int64_t     enc_height       = 0;
+    int32_t     image_min_tokens = 0;  // > 0: the vision budget's lower end in tokens (default 8)
+    int32_t     image_max_tokens = 0;  // > 0: its upper end (default 8192)
 };
 
 // the Attribution Notice of the engine's licence (the Project Maya Attribution License 1.0; LICENSES.md quotes it):
@@ -410,6 +412,10 @@ const char * const USAGE =
     "  --size WxH               with --encode-image: a raw RGB file's width and height\n"
     "  --mmproj FILE            the model's vision projector (clip.*, qwen3vl_merger): pictures in a chat with --serve,\n"
     "                           or one picture through the tower alone with --encode-image\n"
+    "  --image-min-tokens N     with --mmproj: a picture's smallest size in merged tokens of patch x merge squared\n"
+    "                           (default 8; at Qwen4's factor 32 one token is 32 x 32 = 1024 pixels)\n"
+    "  --image-max-tokens N     with --mmproj: a picture's largest size in those tokens; larger pictures are scaled\n"
+    "                           down keeping the aspect ratio (default 8192, about 8.4 megapixels at factor 32)\n"
     "  --backends               the compute backends this build carries: cpu, then the GPU one it was built with\n"
     "                           (cuda or hip; nothing there when it was built without one), and exit\n"
     "  --version, --help        the version and the engine's Attribution Notice, or this text, then exit\n"
@@ -658,6 +664,16 @@ std::string parse_args(int argc, char ** argv, args & a) {
             if (!value(a.mmproj) || a.mmproj.empty()) {
                 return "--mmproj needs a file (the model's vision projector)";
             }
+        } else if (f == "--image-min-tokens") {
+            if (!value(v) || !to_int(v, 1, INT32_MAX, n)) {
+                return "--image-min-tokens needs a whole number of tokens from 1 up";
+            }
+            a.image_min_tokens = (int32_t) n;
+        } else if (f == "--image-max-tokens") {
+            if (!value(v) || !to_int(v, 1, INT32_MAX, n)) {
+                return "--image-max-tokens needs a whole number of tokens from 1 up";
+            }
+            a.image_max_tokens = (int32_t) n;
         } else if (f == "--size") {
             if (!value(v)) {
                 return "--size needs WxH";
@@ -1128,6 +1144,9 @@ int run(int argc, char ** argv) {
     if (!a.mmproj.empty() && a.encode_image.empty() && !a.serve) {
         return fail("--mmproj goes with --serve (pictures in a chat) or --encode-image (the vision tower alone)", 2);
     }
+    if (a.image_min_tokens > 0 && a.image_max_tokens > 0 && a.image_min_tokens > a.image_max_tokens) {
+        return fail("--image-min-tokens must not exceed --image-max-tokens", 2);
+    }
     if ((!a.dump_image.empty() || a.enc_width > 0) && a.encode_image.empty()) {
         return fail("--dump-image and --size go with --encode-image", 2);
     }
@@ -1175,6 +1194,8 @@ int run(int argc, char ** argv) {
             eo.height     = (int32_t) a.enc_height;
             eo.dump_image = a.dump_image;
             eo.n_threads  = threads;
+            eo.image_min_tokens = a.image_min_tokens;
+            eo.image_max_tokens = a.image_max_tokens;
             const q4::encode_image_result r = q4::run_encode_image(eo);
             say(strf("maya-qwen4moe: vision: %d x %d pixels, %d x %d encoded, %lld rows of %d in %.1f ms (%.1f ms "
                      "warm); text position %d, the text after it continues at %d; row 0 at (t, y, x, z) %d, %d, %d, "
@@ -1876,7 +1897,9 @@ int run(int argc, char ** argv) {
         } else {
             try {
                 q4::mmproj_options mo;
-                mo.n_embd_text = (int32_t) hp.n_embd;
+                mo.n_embd_text       = (int32_t) hp.n_embd;
+                mo.image_min_tokens  = a.image_min_tokens;
+                mo.image_max_tokens  = a.image_max_tokens;
                 so.vision_proj = q4::mmproj::load(a.mmproj, mo);
             } catch (const std::exception & e) {
                 so.vision_off = e.what();

@@ -180,11 +180,16 @@ std::unique_ptr<mmproj> mmproj::load(const std::string & path, const mmproj_opti
         throw error(path + fmt(": spatial_merge_size (%u) must be 2", hp.n_merge));
     }
 
-    // the pixel budget: set_limit_image_tokens(8, 4096), the caller's token counts overriding either end. The Qwen3-VL
-    // case of mtmd reads no clip.vision.image_min_pixels / image_max_pixels key, so neither do we.
+    // the pixel budget: 8 to 8192 tokens (Maya's default; mtmd's is 8 to 4096), the caller's token counts overriding
+    // either end. The Qwen3-VL case of mtmd reads no clip.vision.image_min_pixels / image_max_pixels key, so neither
+    // do we.
     const int64_t patch_area = (int64_t) hp.patch_size * hp.patch_size * hp.n_merge * hp.n_merge;
     const int64_t min_tok    = opt.image_min_tokens > 0 ? opt.image_min_tokens : 8;
-    const int64_t max_tok    = opt.image_max_tokens > 0 ? opt.image_max_tokens : 4096;
+    const int64_t max_tok    = opt.image_max_tokens > 0 ? opt.image_max_tokens : 8192;
+    if (min_tok > max_tok) {
+        throw error(path + fmt(": the picture token budget [%lld, %lld] is inverted", (long long) min_tok,
+                               (long long) max_tok));
+    }
     if (min_tok * patch_area > INT32_MAX || max_tok * patch_area > INT32_MAX) {
         throw error(path + ": the picture token budget does not fit 32-bit pixel counts");
     }

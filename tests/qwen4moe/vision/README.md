@@ -69,16 +69,17 @@ sources (`q4v::fnv1a64`), so a test can check its own copy first.
 | square | 1 | 62 x 62 | 64 x 64 | 8 x 8 | 64 | 256 | 8 | the 16 x 16 patch grid of the position table: no interpolation |
 | nonsquare | 2 | 100 x 52 | 96 x 48 | 12 x 6 | 72 | 288 | 12 | both edges round half to even (12.5 -> 12, 6.5 -> 6) |
 | small | 3 | 10 x 7 | 32 x 24 | 4 x 3 | 12 | 48 | 4 | below the minimum of 8 tokens: scaled up |
-| large | 4 | 600 x 520 | 544 x 472 | 68 x 59 | 4012 | 16048 | 68 | above the maximum of 4096 tokens: scaled down |
+| large | 4 | 600 x 520 | 600 x 520 | 75 x 65 | 4875 | 19500 | 75 | 4875 tokens fits Maya's 8192-token budget (above mtmd's 4096) |
 | clip | 10, 11, 12 | 3 frames of 50 x 30 | 48 x 32 per frame | 6 x 4 per chunk | 24 + 24 | 96 per chunk | 6 per chunk | video: frames 0+1 make one chunk, frame 2 one alone |
 
 How libmtmd c1ba741d gets there (the tower must do the same):
 
 - Still pictures: `calc_size_preserved_ratio` in float32 with align 8 (patch 4 x merge 2): each edge rounded to a
-  multiple of 8 with round half to even (`nearbyint`), at least 8; if the area is above max_pixels = 4096 x 64 =
-  262144, beta = sqrt(h * w / max_pixels) and each edge becomes floor(edge / beta / 8) * 8 (at least 8); if below
+  multiple of 8 with round half to even (`nearbyint`), at least 8; if the area is above max_pixels = 8192 x 64 =
+  524288, beta = sqrt(h * w / max_pixels) and each edge becomes floor(edge / beta / 8) * 8 (at least 8); if below
   min_pixels = 8 x 64 = 512, beta = sqrt(min_pixels / (h * w)) and each edge becomes ceil(edge * beta / 8) * 8. The
-  limits are the Qwen3-VL defaults (8 to 4096 tokens): the Qwen4 mmproj has no clip.vision.image_min/max_pixels.
+  limits are Maya's Qwen3-VL defaults (8 to 8192 tokens, up from mtmd's 8 to 4096): the Qwen4 mmproj has no
+  clip.vision.image_min/max_pixels, and `--image-min-tokens` / `--image-max-tokens` override either end.
   A Python smart_resize in double precision with round() gives the same sizes for all four cases.
 - Video frames (bitmaps marked `mtmd_bitmap_set_is_video` and `_set_mergeable`): only snapped to the grid,
   max(8, nearbyint(edge / 8) * 8), no token limits. `mtmd_get_video_config(50, 30, 3 frames, 2 fps)` answers

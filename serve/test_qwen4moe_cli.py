@@ -179,6 +179,15 @@ class NoModel(unittest.TestCase):
         self.assertIn("--help", err, f"the error does not point at --help: {err!r}")
         self.assertEqual(out, "", "a start that fails writes nothing on stdout")
 
+    def test_13_bad_image_token_budget(self):
+        for extra in (["--image-min-tokens", "0"], ["--image-max-tokens", "-1"],
+                      ["--image-min-tokens", "200", "--image-max-tokens", "100"]):
+            args = ["--serve", *extra]
+            rc, out, err = run(args)
+            self.assertEqual(rc, 2, f"{args} must exit 2, not {rc}: {err}")
+            self.assertIn("image-", err, f"the error does not name the budget flag: {err!r}")
+            self.assertEqual(out, "", "a start that fails writes nothing on stdout")
+
 
 class TheModel(unittest.TestCase):
     """model-info, standalone-run: describe the model, then run it without the server."""

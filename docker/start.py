@@ -124,6 +124,8 @@ DEFAULTS = {
     "MAYA_QWEN4_VISION": "F16",            # the vision projector's file, mmproj-<TYPE>.gguf at the model tree's
                                            # root: "F16" (the setup's default), "F32" (twice the RAM, ~1.8 GB, the
                                            # sharper one) or "BF16"; MAYA_VISION=no still reads text only
+    "MAYA_QWEN4_IMAGE_MAX_TOKENS": "8192", # the picture pixel budget's upper end (--image-max-tokens): one
+                                           # token is 32 x 32 = 1024 pixels, so 8192 is ~8.4 MP (a 4K screenshot)
     "MAYA_MODEL": "glm-5.3-flash",         # the default model: "glm-5.3-flash", "hy4-flash" or "qwen4-35b-a3b"
     "MAYA_MODELS_DIRS": "/models",         # the mounted models root: lets runtime LoRA paths reach adapters placed
                                            # beside the model trees (<models>/<owner>/<repo>/...), not only inside one
@@ -411,6 +413,16 @@ def manage_qwen4(cfg: str) -> None:
                 "\n[entrypoint]       - the model reads text only")
     else:
         args = set_flag(args, "--mmproj")
+    # the picture token cap (--image-max-tokens): a whole number of tokens from 1 up, written on every start
+    try:
+        max_img_tokens = int(env["MAYA_QWEN4_IMAGE_MAX_TOKENS"])
+        if max_img_tokens < 1:
+            raise ValueError
+    except ValueError:
+        say(f"[entrypoint] note: MAYA_QWEN4_IMAGE_MAX_TOKENS={env['MAYA_QWEN4_IMAGE_MAX_TOKENS']!r} is not a "
+            "positive integer - 8192 used")
+        max_img_tokens = 8192
+    args = set_flag(args, "--image-max-tokens", max_img_tokens)
     # the refusal direction, pinned like GLM's MAYA_ABLATE: "on" makes it the page default, so
     # every request that leaves `ablate` out projects it (the server sends the engine ablate=1;
     # a request's ablate: false sends nothing and the engine's --ablate-default off keeps the

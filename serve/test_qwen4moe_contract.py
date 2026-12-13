@@ -1364,7 +1364,7 @@ class Qwen4moeContract(unittest.TestCase):
         self.assertEqual(int(info["vision_patch"]), 4, info)      # (the tiny mmproj: patch 4, merge 2, factor 8)
         self.assertEqual(int(info["vision_merge"]), 2, info)
         self.assertEqual(int(info["vision_min_pixels"]), 8 * 64, info)
-        self.assertEqual(int(info["vision_max_pixels"]), 4096 * 64, info)
+        self.assertEqual(int(info["vision_max_pixels"]), 8192 * 64, info)
         ids, geni = self.picture_chat(info)
         line = f"GENI 8 {self.keys()} {geni} {','.join(map(str, ids))}"
         got = self.gen(8, ids=ids, raw=line, proc=proc, lines=lines)

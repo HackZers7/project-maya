@@ -3,7 +3,7 @@
 
 The server's half of the model's image processor, as the engine's tower does it (docs/qwen4moe/PROTOCOL.md 3.3, the
 engine says `INFO vision=qwen4moe`): a picture is resized (aspect kept, bicubic) to sides that are multiples of
-patch x merge (32: patch 16, merged 2 x 2) with the tower's pixel budget (8 to 4096 image tokens unless the engine's
+patch x merge (32: patch 16, merged 2 x 2) with the tower's pixel budget (8 to 8192 image tokens unless the engine's
 INFO says otherwise), and the span the model's template writes for it,
 
     <|vision_start|> <|image_pad|> <|vision_end|>
@@ -38,7 +38,7 @@ class Geometry:
     patch: int = 16
     merge: int = 2
     min_pixels: int = 8192
-    max_pixels: int = 4194304
+    max_pixels: int = 8192 * 32 * 32
     image_token: int = -1
     image_start: int = -1
     image_end: int = -1
@@ -69,9 +69,9 @@ class Geometry:
 
     @property
     def max_tokens(self) -> int:
-        """The most image tokens a picture may take, and the start and end tokens around them."""
-        side = math.isqrt(self.max_pixels) // self.factor * self.factor
-        return self.rows(side, side) + 2
+        """The most image tokens a picture of max_pixels may take, plus the start and end tokens around them (a
+        square root rounded down to the factor would undercount a budget that is not a whole square)."""
+        return self.max_pixels // (self.factor * self.factor) + 2
 
 
 def smart_resize(height: int, width: int, g: Geometry) -> tuple[int, int]:

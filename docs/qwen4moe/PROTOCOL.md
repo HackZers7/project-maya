@@ -969,6 +969,7 @@ family. Until then a config written with `--model` gets the fallback range, 4,09
 | `--drafting auto|on|off|mtp|lookup|mtp+lookup` | section 8; `auto` without a record or draft ids is off on the CPU path |
 | `--cpu-threads <N>` | default: the physical cores; INFO `cpu_threads=` |
 | `--prefill-chunk <N>` (also `--prefill auto|<N>`, GLM's name: `auto` = 512) | prompt tokens per chunk (one PP each; STOP is looked at between chunks); default 512 |
+| `--image-min-tokens <N>`, `--image-max-tokens <N>` | with `--mmproj` (and `--encode-image`): the picture's pixel budget in merged patch x merge squares; default 8 to 8192 (at factor 32, 8192 to 8388608 pixels in INFO `vision_min_pixels` / `vision_max_pixels`) |
 | `--cal-file <file>` | the calibration store (src/qwen4moe/q4_cal.h): read at start if it is there - `run` gives `--cpu-threads` and `--prefill-chunk` where they are not given, `drafting` gives `auto`'s choice - and written atomically after a measurement; a bad file is a WARNING, never a failure; tools/calibrate_qwen4moe.py fills it |
 | `--ignore-cal` | the store is neither read nor written (the flags' defaults are used) |
 | `--recalibrate` | measure again what the store has (`--drafting auto`) instead of reading the record |

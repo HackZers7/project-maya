@@ -2,7 +2,7 @@
 """serve/test_qwen4moe_vision.py - the server's half of maya-qwen4moe's pictures (serve/qwen4moe_vision.py): the
 resize, the span the template's one pad token becomes, and the MMI1 file the engine reads.
 
-The expected sizes are tests/qwen4moe/test_vision.cpp's table for the real tower (factor 32, 8 to 4096 tokens), so the
+The expected sizes are tests/qwen4moe/test_vision.cpp's table for the real tower (factor 32, 8 to 8192 tokens), so the
 server and the engine size a picture the same way."""
 import struct
 import tempfile
@@ -13,8 +13,8 @@ from serve import qwen4moe_vision as V
 
 
 def real_geometry(**kw) -> V.Geometry:
-    """The real tower's: patch 16, merge 2 (factor 32), 8 to 4096 image tokens."""
-    return V.Geometry(**{"min_pixels": 8 * 32 * 32, "max_pixels": 4096 * 32 * 32, **kw})
+    """The real tower's: patch 16, merge 2 (factor 32), 8 to 8192 image tokens."""
+    return V.Geometry(**{"min_pixels": 8 * 32 * 32, "max_pixels": 8192 * 32 * 32, **kw})
 
 
 class SmartResize(unittest.TestCase):
@@ -22,8 +22,8 @@ class SmartResize(unittest.TestCase):
         g = real_geometry()
         for (w, h), want in {(1, 1): (96, 96), (16, 15): (96, 96), (48, 80): (96, 128), (112, 144): (128, 128),
                              (90, 90): (96, 96), (1024, 768): (1024, 768), (1920, 1080): (1920, 1088),
-                             (2048, 2048): (2048, 2048), (4000, 3000): (2336, 1760), (8000, 6000): (2336, 1760),
-                             (4000, 100): (4000, 96), (12345, 6789): (2752, 1504)}.items():
+                             (2048, 2048): (2048, 2048), (4000, 3000): (3328, 2496), (8000, 6000): (3328, 2496),
+                             (4000, 100): (4000, 96), (12345, 6789): (3904, 2144)}.items():
             self.assertEqual(V.smart_resize(h, w, g), (want[1], want[0]), (w, h))
 
     def test_the_budget_holds(self):
@@ -100,7 +100,7 @@ class Spans(unittest.TestCase):
                                   "image_end": 101})
         self.assertEqual((g.factor, g.rows(64, 96), g.max_tokens), (32, 6, 4096 + 2))
         d = V.Geometry.from_info({})                             # (an engine that said nothing: the defaults)
-        self.assertEqual((d.image_token, d.factor), (-1, 32))
+        self.assertEqual((d.image_token, d.factor, d.max_tokens), (-1, 32, 8192 + 2))
 
 
 class CountTokensInTheServer(unittest.TestCase):

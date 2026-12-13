@@ -92,8 +92,8 @@ struct mmproj_tensors {
 
 struct mmproj_options {
     uint32_t n_embd_text      = 0;  // the text model's n_embd: the rows must be this wide (0: not checked)
-    int32_t  image_min_tokens = 0;  // > 0: the pixel budget's lower end in tokens (mtmd's --image-min-tokens)
-    int32_t  image_max_tokens = 0;  // > 0: its upper end (mtmd's --image-max-tokens)
+    int32_t  image_min_tokens = 0;  // > 0: the pixel budget's lower end in tokens (--image-min-tokens; default 8)
+    int32_t  image_max_tokens = 0;  // > 0: its upper end (--image-max-tokens; default 8192)
 };
 
 class mmproj {
