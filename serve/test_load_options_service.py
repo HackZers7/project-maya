@@ -376,15 +376,16 @@ class LoraHotSwap(Harness):
         self.assertEqual(self.svc.engine.commands, [f"LORA {self.a}"])
 
     def test_maya_models_dirs_extends_the_allowed_folders(self):
-        mount = self.d / "mount"
+        mount = self.d / "mount" / "models"
         extra = mount / "LPFchan" / "Qwen4-35B-A3B-Multilingual-Fix-LoRA"
         extra.mkdir(parents=True)
         adapter = extra / "fix.gguf"
         adapter.write_bytes(b"adapter")
         with mock.patch.dict("os.environ", {"MAYA_MODELS_DIRS": str(mount)}):
-            self.assertEqual(
-                self.svc.load_options_apply({"lora": "LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA/fix.gguf"}),
-                {"lora": "LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA/fix.gguf"})
+            for rel in ("LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA/fix.gguf",
+                        "models/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA/fix.gguf"):
+                self.assertEqual(
+                    self.svc.load_options_apply({"lora": rel}), {"lora": rel})
             self.assertEqual(self.svc.engine.commands, [f"LORA {adapter}"])
             outside = self.d / "outside.gguf"
             outside.write_bytes(b"adapter")

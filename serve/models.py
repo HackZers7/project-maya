@@ -2408,6 +2408,8 @@ def lora_resolve(root: Path, value: str) -> Path | None:
         p = _res(raw)
     else:
         candidates = [d / raw for d in allowed]
+        if raw.parts and raw.parts[0] == "models":   # "models/<owner>/<repo>/..." against a mounted .../models root
+            candidates += [d.parent / raw for d in allowed if d.name == "models"]
         p = next((r for r in (_res(c) for c in candidates) if r is not None and r.is_file()), _res(raw))
     if p is None or p.suffix.lower() != ".gguf" or not p.is_file():
         raise ValueError(f"lora: no .gguf adapter file at {value!r}")
