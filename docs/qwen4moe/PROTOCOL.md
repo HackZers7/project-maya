@@ -627,6 +627,7 @@ close, server.py:8749-8756) and `close()` (STOP then QUIT, server.py:2122-2125).
 | end of stdin | as QUIT | |
 | `VLEND` | `VLENT ...` once the expert cache's tail is freed for the external encoder; ERR on an engine that lends nothing (serve/test_engine_contract.py:269-277) | server.py:1920-1939, sent only with INFO `vision_lend > 0` (server.py:8563-8569) |
 | `VRECLAIM` | `VRECLAIMED ...`, or ERR | as above |
+| `LORA <path>` / `LORA OFF` | `LORA OK rank=<n> scale=<s>` (or `LORA OK off`), or `ERR <message>` alone. Replaces (or clears) the output-head adapter between requests; the path is the rest of the line. The adapter is validated and prepared before the old one is released, so an error keeps the previous adapter active | server.py `StrataEngine.set_lora`, under every FIFO place |
 | any other line | `ERR <message>` (serve/glm_dsa_fake_engine.py); an empty line is ignored | |
 
 ### 5.3 Timing the server expects

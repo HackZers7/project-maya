@@ -18,7 +18,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import model_api, server as SV  # noqa: E402
-from serve.test_load_options_service import SpawnEngine  # noqa: E402
+from serve.test_load_options_service import SpawnEngine, qwen4_cfg  # noqa: E402
 from serve.test_models import Served, hy4_cfg  # noqa: E402
 
 
@@ -252,6 +252,63 @@ class ChatCompletions(Endpoints):
         self.assertIn("vision", json.dumps(b))
         self.assertIs(self.svc.engine, old)
         self.assertEqual(self.spawned, [])
+
+
+class LoraCompletions(Endpoints):
+    """Qwen4's `lora` request field and `load-options.lora` over HTTP, without a respawn."""
+
+    MESSAGES = [{"role": "user", "content": "hi"}]
+
+    def setUp(self):
+        super().setUp()
+        self.models = self.d / "models"
+        self.svc.config_path = str(qwen4_cfg(self.d / "configs", models_dir=self.models))
+        self.engine.info = {}
+        self.adapters = self.models / "LPFchan"
+        self.adapters.mkdir(parents=True)
+        self.a = self.adapters / "a.gguf"
+        self.a.write_bytes(b"adapter a")
+        self.sampling_seen = []
+        real_gen = self.engine.generate
+
+        def spy(ids, max_new, sampling, cancel, embeddings=None):
+            self.sampling_seen.append(sampling.get("lora"))
+            yield from real_gen(ids, max_new, sampling, cancel, embeddings)
+
+        self.engine.generate = spy
+
+    def post(self, **extra):
+        return self.req("POST", "/v1/chat/completions", {"messages": self.MESSAGES, **extra})
+
+    def test_lora_path_in_request_swaps_and_applies(self):
+        s, b = self.post(lora=str(self.a))
+        self.assertEqual(s, 200, b)
+        self.assertEqual(self.engine.commands, [f"LORA {self.a}"])
+        self.assertEqual(self.sampling_seen, [True])
+        self.assertEqual(self.spawned, [])
+
+        s, _ = self.post(lora=True)
+        self.assertEqual(s, 200)
+        s, _ = self.post(lora="")
+        self.assertEqual(s, 200)
+        self.assertEqual(self.engine.commands, [f"LORA {self.a}", "LORA OFF"])
+        self.assertEqual(self.sampling_seen, [True, True, False])
+
+    def test_load_options_lora_loads_without_applying_unless_asked(self):
+        s, b = self.post(**{"load-options": {"lora": str(self.a)}})
+        self.assertEqual(s, 200, b)
+        self.assertEqual(self.engine.commands, [f"LORA {self.a}"])
+        self.assertEqual(self.sampling_seen, [None])
+
+    def test_lora_true_without_an_adapter_is_400(self):
+        s, b = self.post(lora=True)
+        self.assertEqual(s, 400, b)
+        self.assertEqual(self.engine.commands, [])
+
+    def test_an_invalid_request_body_does_not_swap_the_adapter_before_its_400(self):
+        s, b = self.post(lora=str(self.a), temperature="hot")
+        self.assertEqual(s, 400, b)
+        self.assertEqual(self.engine.commands, [])
 
 
 class Responses(Endpoints):

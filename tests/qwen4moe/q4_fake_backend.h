@@ -271,6 +271,20 @@ class fake_backend final : public q4::backend {
         q4::backend::step_batch(in);
     }
 
+    // --- lora adapter on the output head: held so the serve command's swap / clear can be observed ---------------
+    bool lora() const override { return true; }
+
+    void set_lora(const q4::lora_table & t) override {
+        if (t.rank <= 0 || t.n_embd != info_.n_embd || t.n_vocab != (int32_t) o_.n_vocab) {
+            throw q4::error("fake: the lora table does not fit the model");
+        }
+        lora_tab_ = t;
+    }
+
+    void clear_lora() override { lora_tab_ = q4::lora_table(); }
+
+    const q4::lora_table & lora_tab() const { return lora_tab_; }
+
     q4::restore_point rp_take(int32_t seq) override {
         const seq_state & s = get(seq);
         if (s.toks.empty()) {
@@ -417,6 +431,7 @@ class fake_backend final : public q4::backend {
     options                      o_;
     q4::backend_info             info_;
     q4::backend_counters         ctr_;
+    q4::lora_table               lora_tab_;
     std::map<int32_t, seq_state> seqs_;
     std::map<int32_t, rp>        rps_;
     int32_t                      next_rp_ = 0;

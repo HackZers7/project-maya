@@ -1065,7 +1065,7 @@ class dev_backend final : public q4::backend {
         // product fuses the greedy argmax). An adapter there would change nothing, silently
         if (split_head_ || sharded_head_ || bp4_ctrl_ != nullptr) {
             throw error("lora: this backend's output head is the split-plane, the row-sharded or the bit-plane one "
-                        "(a FITQ model on some cards), whose product takes no adapter: start without --lora");
+                        "(a FITQ model on some cards), whose product takes no adapter");
         }
         // the strength folds into A on upload (a' = scale * a); B is the output head's rows [n_vocab][rank]
         std::vector<float> a((size_t) t.rank * hp.n_embd);
@@ -1074,25 +1074,56 @@ class dev_backend final : public q4::backend {
         }
         const size_t a_bytes = a.size() * sizeof(float);
         const size_t b_bytes = (size_t) hp.n_vocab * (size_t) t.rank * sizeof(float);
-        sync_all();
-        drop_graphs();
-        release_lora();  // (replaces the one held)
+        // allocate and upload the replacement before touching the one held: a failed runtime swap keeps the old one
+        struct pending_lora {
+            dev_part * part;
+            float *    a;
+            float *    b;
+        };
+        std::vector<pending_lora> pending;
+        auto drop_pending = [&]() noexcept {
+            for (auto & buf : pending) {
+                for (float * p : {buf.a, buf.b}) {
+                    try {
+                        ops_->release(buf.part->dev, p, q4_mem::device);
+                    } catch (...) {
+                    }
+                }
+            }
+        };
         try {
             for (dev_part & pt : parts_) {
                 if (!pt.has_head) {
                     continue;  // (the device that computes the head's rows is the one that applies the adapter)
                 }
-                pt.lora_a_dev = static_cast<float *>(ops_->alloc(pt.dev, a_bytes, q4_mem::device));
-                pt.lora_b_dev = static_cast<float *>(ops_->alloc(pt.dev, b_bytes, q4_mem::device));
-                ops_->copy(pt.L, pt.lora_a_dev, a.data(), a_bytes);
-                ops_->copy(pt.L, pt.lora_b_dev, t.b.data(), b_bytes);
-                pt.f.lora_a    = pt.lora_a_dev;
-                pt.f.lora_b    = pt.lora_b_dev;
-                pt.f.lora_rank = t.rank;
+                float * na = static_cast<float *>(ops_->alloc(pt.dev, a_bytes, q4_mem::device));
+                try {
+                    float * nb = static_cast<float *>(ops_->alloc(pt.dev, b_bytes, q4_mem::device));
+                    ops_->copy(pt.L, na, a.data(), a_bytes);
+                    ops_->copy(pt.L, nb, t.b.data(), b_bytes);
+                    pending.push_back({&pt, na, nb});
+                } catch (...) {
+                    try {
+                        ops_->release(pt.dev, na, q4_mem::device);
+                    } catch (...) {
+                    }
+                    throw;
+                }
             }
         } catch (...) {
-            release_lora();
+            drop_pending();
             throw;
+        }
+        sync_all();
+        drop_graphs();
+        release_lora();  // (replaces the one held, now that the replacement is resident)
+        for (const auto & buf : pending) {
+            dev_part & pt  = *buf.part;
+            pt.lora_a_dev  = buf.a;
+            pt.lora_b_dev  = buf.b;
+            pt.f.lora_a    = pt.lora_a_dev;
+            pt.f.lora_b    = pt.lora_b_dev;
+            pt.f.lora_rank = t.rank;
         }
         lora_set_ = true;
         sync_all();

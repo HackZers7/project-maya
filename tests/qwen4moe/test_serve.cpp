@@ -1491,6 +1491,105 @@ void test_refusals() {
     CHECK(c.T == ref);
 }
 
+// A minimal output.weight LoRA adapter GGUF for the fake model (hidden 8, vocab V): rank 4, alpha 8 (scale 2).
+template <typename T> void lora_put(std::vector<uint8_t> & b, T v) {
+    const uint8_t * p = reinterpret_cast<const uint8_t *>(&v);
+    b.insert(b.end(), p, p + sizeof(T));
+}
+
+std::string write_test_lora(const std::string & path, int64_t wrong_b_rank = 0) {
+    auto str = [](std::vector<uint8_t> & b, const std::string & s) {
+        lora_put<uint64_t>(b, s.size());
+        b.insert(b.end(), s.begin(), s.end());
+    };
+    std::vector<uint8_t> b;
+    lora_put<uint32_t>(b, 0x46554747u);
+    lora_put<uint32_t>(b, 3);
+    lora_put<uint64_t>(b, 2);
+    lora_put<uint64_t>(b, 4);
+    for (const auto & kv : {std::pair<const char *, const char *>{"general.architecture", "qwen4exp"},
+                            {"general.type", "adapter"}, {"adapter.type", "lora"}}) {
+        str(b, kv.first);
+        lora_put<uint32_t>(b, 8);
+        str(b, kv.second);
+    }
+    str(b, "adapter.lora.alpha");
+    lora_put<uint32_t>(b, 6);
+    lora_put<float>(b, 8.0f);
+    const int64_t b_rank = wrong_b_rank > 0 ? wrong_b_rank : 4;
+    uint64_t      off    = 0;
+    for (const auto & t : {std::pair<const char *, std::vector<int64_t>>{"output.weight.lora_a", {8, 4}},
+                           {"output.weight.lora_b", {b_rank, (int64_t) V}}}) {
+        str(b, t.first);
+        lora_put<uint32_t>(b, (uint32_t) t.second.size());
+        for (int64_t d : t.second) {
+            lora_put<int64_t>(b, d);
+        }
+        lora_put<uint32_t>(b, q4::T_F32);
+        lora_put<uint64_t>(b, off);
+        off += ((uint64_t) t.second[0] * (uint64_t) t.second[1] * 4 + 31) / 32 * 32;
+    }
+    while (b.size() % 32) {
+        b.push_back(0);
+    }
+    for (int i = 0; i < 32 + (int) b_rank * (int) V; ++i) {
+        lora_put<float>(b, 0.01f * (float) (i % 13));
+    }
+    while (b.size() % 32) {
+        b.push_back(0);
+    }
+    std::ofstream f(path, std::ios::binary);
+    f.write(reinterpret_cast<const char *>(b.data()), (std::streamsize) b.size());
+    return path;
+}
+
+void test_lora_command() {
+    const std::string dir  = (std::filesystem::temp_directory_path() / "maya-q4-serve-lora").string();
+    std::error_code   ec;
+    std::filesystem::create_directories(dir, ec);
+    const std::string good = write_test_lora(dir + "/adapter.gguf");
+    const std::string bad  = write_test_lora(dir + "/wrong-rank.gguf", 3);
+    const std::string junk = dir + "/junk.gguf";
+    {
+        std::ofstream f(junk);
+        f << "not a gguf";
+    }
+
+    engine e;
+    CHECKF(e.be.lora_tab().rank == 0, "starts without an adapter");
+    const auto ask_lora = [&](const std::string & line) {
+        e.send(line);
+        pipe_out::line l;
+        CHECK(e.pout.next(l, 10.0));
+        return l.text;
+    };
+
+    // loading at runtime on an engine started without --lora
+    const std::string ok = ask_lora("LORA " + good);
+    CHECKF(ok == "LORA OK rank=4 scale=2", "got: %s", ok.c_str());
+    CHECK(e.be.lora_tab().rank == 4 && e.be.lora_tab().scale == 2.0f);
+    reply r = e.ask(gen_line(4, prompt_of(3, 6), std::string(NO_END) + " lora=1"));
+    CHECK(r.ok && r.T.size() == 4);
+
+    // a bad adapter leaves the previous one in place
+    const std::string err = ask_lora("LORA " + bad);
+    CHECK(err.rfind("ERR ", 0) == 0 && err.find("lora") != std::string::npos);
+    CHECK(e.be.lora_tab().rank == 4);
+    CHECK(ask_lora("LORA " + dir + "/missing.gguf").rfind("ERR ", 0) == 0);
+    CHECK(e.be.lora_tab().rank == 4);
+    CHECK(ask_lora("LORA " + junk).rfind("ERR ", 0) == 0);
+    CHECK(e.be.lora_tab().rank == 4);
+    CHECK(ask_lora("LORA").rfind("ERR ", 0) == 0);
+    CHECK(e.be.lora_tab().rank == 4);
+
+    // unloading returns to the base model without restarting the engine
+    CHECK(ask_lora("LORA OFF") == "LORA OK off");
+    CHECK(e.be.lora_tab().rank == 0);
+    reply base = e.ask(gen_line(4, prompt_of(3, 6), std::string(NO_END) + " lora=1"));
+    CHECK(base.ok && base.T.size() == 4);
+    std::filesystem::remove_all(dir, ec);
+}
+
 void test_failures() {
     // non-finite logits after the prompt: ERR (non-finite) + DONE cancel in one flush, the state dropped
     {
@@ -3133,6 +3232,7 @@ int main() {
         {"long prompt", test_long_prompt},
         {"stop", test_stop},            {"think", test_think},         {"think soft", test_think_soft},
         {"quit and eof", test_quit_and_eof}, {"refusals", test_refusals}, {"failures", test_failures},
+        {"lora command", test_lora_command},
         {"end set", test_end_set},      {"qwen4 signal", test_qwen4_signal},
         {"cpu backend", test_cpu_backend}, {"watchdog", test_watchdog},
         {"starts", test_starts},       {"modes", test_modes},

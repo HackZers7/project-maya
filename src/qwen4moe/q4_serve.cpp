@@ -6,6 +6,7 @@
 #include "q4_serve.h"
 
 #include "q4_convo.h"
+#include "q4_lora.h"
 #include "q4_mmproj.h"
 #include "q4_sampler.h"
 #include "q4_vision.h"
@@ -1598,7 +1599,37 @@ struct serve_session::impl {
         split(line, f);
         const std::string w = f.empty() ? std::string() : f[0].str();
         std::string       msg;
-        if (w == "VLEND") {
+        if (w == "LORA") {
+            // LORA <adapter.gguf> replaces the held adapter; LORA OFF unloads it (the rest of the line is the path,
+            // so spaces in it need no quoting). Runs on the worker between requests: no step sees a half-set head.
+            const size_t      pos = line.find_first_not_of(" \t", 4);
+            const std::string arg = pos == std::string::npos ? std::string() : line.substr(pos);
+            if (arg.empty()) {
+                msg = "LORA: needs an adapter GGUF path, or OFF to unload";
+            } else if (arg == "OFF") {
+                be.clear_lora();
+                opt.lora_loaded = false;
+                emit("LORA OK off\n");
+                return;
+            } else if (!be.lora()) {
+                msg = "LORA: this backend cannot take a lora adapter";
+            } else {
+                try {
+                    std::vector<std::string> notes;
+                    const lora_table t = load_lora_adapter(arg, be.info().n_embd, be.info().n_vocab, &notes);
+                    be.set_lora(t);  // throws before releasing the old adapter when the file or head cannot take it
+                    opt.lora_loaded = true;
+                    for (const std::string & n : notes) {
+                        say("qwen4moe serve: lora: " + n);
+                    }
+                    say("qwen4moe serve: lora adapter rank " + std::to_string(t.rank) + " from " + arg);
+                    emit(strf("LORA OK rank=%d scale=%g\n", t.rank, (double) t.scale));
+                    return;
+                } catch (const std::exception & ex) {
+                    msg = std::string("LORA: ") + ex.what();
+                }
+            }
+        } else if (w == "VLEND") {
             msg = "VLEND: this engine lends no memory to a picture encoder (it sends no INFO vision_lend)";
         } else if (w == "VRECLAIM") {
             msg = "VRECLAIM: this engine has lent no memory";

@@ -2156,6 +2156,11 @@ class StrataEngine:
             if got.startswith("ERR"):
                 raise ValueError(got[4:].strip())
 
+    def set_lora(self, path) -> str:
+        """Hot-swap the output-head LoRA adapter (Qwen4's `LORA <path>`), or unload it with None (`LORA OFF`), between
+        requests -> the engine's LORA OK line; ValueError on its ERR.  The caller holds every FIFO place."""
+        return self.command("LORA " + (str(path) if path is not None else "OFF"), expect="LORA OK")
+
     def wrap(self):
         """The server is stopping: a request still thinking closes its reasoning at the next token and answers."""
         self._ask_end()
@@ -3552,6 +3557,7 @@ class Service:
         # In-memory only: a restart returns every model to its config's own settings; nothing is written to disk.
         self._load_options = {}
         self._load_options_map = {}
+        self._lora_path: Path | None = None             # the adapter in the running Qwen4 engine's slot (None: none)
         self.updater = Updater(MAYA_VERSION)             # About > Updates: a newer release, and updating to it
         self._derive_stop_state()
 
@@ -3645,10 +3651,11 @@ class Service:
                 "why": "" if loaded else
                 (getattr(self, "ablate_why", "") or "no refusal direction loaded for this model")}
 
-    def check_request(self, req: dict) -> None:
+    def check_request(self, req: dict, pending_lora: bool = False) -> None:
         """A request's sampling fields and logit_bias, checked (a ValueError is the 400) and kept in the form the engine
         line takes, before anything is sent.  A logit_bias needs an engine that applies it (INFO logit_bias=1): an
-        older one would answer as if it had none."""
+        older one would answer as if it had none.  pending_lora skips only the loaded-adapter check when this
+        request's own load-options is about to hot-swap one in."""
         check_request_sampling(req)
         bias = logit_bias_of(req.get("logit_bias"), len(getattr(self.tok, "tokens", None) or ()) or None)
         if bias and (getattr(self.engine, "info", None) or {}).get("logit_bias") != 1:
@@ -3666,7 +3673,7 @@ class Service:
         lora = req.get("lora")
         if lora is not None and not isinstance(lora, bool):
             raise ValueError("lora: true or false")
-        if lora is True and (getattr(self.engine, "info", None) or {}).get("lora") != 1:
+        if lora is True and not pending_lora and (getattr(self.engine, "info", None) or {}).get("lora") != 1:
             raise ValueError("lora: this model has no lora adapter loaded (place the adapter file in the models "
                              "tree by hand and set MAYA_QWEN4_LORA=on, see docker/start.py)")
         # ignore_eos (vLLM's and llama.cpp's): the tokens that end an answer are banned, so it runs to max_tokens - as
@@ -3895,6 +3902,7 @@ class Service:
         #  under its config's name, and this is the set a request's compare starts from)
         self._load_options = dict(self._load_options_map.get(Path(self.config_path).name) or {}) \
             if self.config_path else {}
+        self._lora_path = models.lora_file(cfg)
         args = [str(x) for x in cfg.get("args") or []]
         self.model_dir, self.trained_context, self.dspark, self.lookup = None, None, None, None
         tc_flags = ("--glm-pack", "--gguf", "--model", "-m") if models.family(cfg) == "ling" else ("--glm-pack", "--gguf")
@@ -4584,25 +4592,63 @@ class Service:
             desired = load_options.merge(self._load_options_map.get(p.name), opts)
             loaded = self.load_options_loaded()
             self._load_options_check(cfg, desired, loaded["vision"])
-            if not load_options.needs_reload(desired, loaded):
+            lora_value = desired.get("lora")
+            lora_target = self._lora_target(cfg, lora_value)
+            lora_differs = (lora_value is True or isinstance(lora_value, str)) and (
+                lora_target != self._lora_path or
+                (lora_target is not None and (getattr(self.engine, "info", None) or {}).get("lora") != 1))
+            engine_up = not hasattr(self.engine, "alive") or bool(self.engine.alive())
+            if not load_options.needs_reload(desired, loaded) and (engine_up or not lora_differs):
+                if not lora_differs:
+                    self._load_options_remember(p.name, desired)
+                    return desired
+                # only the adapter changes on a running engine: swap it in place instead of respawning the base model
+                self._restart_busy()
+                old = self._load_options_map.get(p.name)
                 self._load_options_remember(p.name, desired)
-                return desired
-            # (the same one-at-a-time discipline as _switch: the checks and the in-flight marker together, then the
-            #  reload itself - outside this lock, since the reload holds every FIFO place while other requests wait)
-            self._restart_busy()
-            old = self._load_options_map.get(p.name)
-            self._load_options_remember(p.name, desired)  # (the swap spawns with the set its target is remembered with)
-            self.model_restart = {"to": p.name, "why": "load-options", "started": time.time()}
+                self.model_restart = {"to": p.name, "why": "lora", "started": time.time()}
+                hot_lora = True
+            else:
+                # (the same one-at-a-time discipline as _switch: the checks and the in-flight marker together, then
+                #  the reload itself - outside this lock, since the reload holds every FIFO place while requests wait)
+                self._restart_busy()
+                old = self._load_options_map.get(p.name)
+                self._load_options_remember(p.name, desired)  # (the swap spawns with the set remembered for it)
+                self.model_restart = {"to": p.name, "why": "load-options", "started": time.time()}
+                hot_lora = False
         try:
-            self._swap_run(p, cfg, rollback_opts=old)
-        except Exception as e:  # noqa: BLE001 - the swap put the old engine back; the error goes to the request
-            self._load_options_remember(p.name, old)       # (the engine and the desired set go back together)
+            if hot_lora:
+                with self.fifo:                              # in-flight requests finish on the old adapter
+                    self.engine.set_lora(lora_target)
+                    self._lora_path = lora_target
+                    info = getattr(self.engine, "info", None)
+                    if isinstance(info, dict):
+                        if lora_target is None:
+                            info.pop("lora", None)
+                        else:
+                            info["lora"] = 1
+            else:
+                self._swap_run(p, cfg, rollback_opts=old)
+        except Exception as e:  # noqa: BLE001 - the old adapter / engine stays active; the error goes to the request
+            self._load_options_remember(p.name, old)
+            if hot_lora:
+                status = 503 if isinstance(e, EngineDied) else 422
+                raise JobError(status, f"the lora swap failed: {e}") from e
             raise JobError(503, f"the load-options reload failed: {e}") from e
         finally:
             with self._switch_cv:
                 self.model_restart = None
                 self._switch_cv.notify_all()
         return desired
+
+    def _lora_target(self, cfg: dict, value) -> Path | None:
+        """The adapter path a load-options `lora` value asks for, or None when the slot is to be (or stay) empty.
+        `false` asks for no change to the slot (only "" unloads)."""
+        if value is True:
+            return self._lora_path or models.lora_file(cfg)
+        if isinstance(value, str):
+            return models.lora_resolve(self.models_root(), value)
+        return None
 
     def load_options_set(self, name: str, opts: dict | None) -> dict:
         """A request's "load-options" for an installed model that is not running (its config file's name, as
@@ -4611,7 +4657,7 @@ class Service:
         desired set now in effect for that model."""
         p = self._model_path(name)
         desired = load_options.merge(self._load_options_map.get(p.name), opts)
-        self._load_options_check(models.read(p), desired)
+        self._load_options_check(models.read(p), desired, running=False)
         self._load_options_remember(p.name, desired)
         return desired
 
@@ -4629,21 +4675,30 @@ class Service:
             out["env"] = {**(out.get("env") or {}), **env}
         if "vision" in opts:
             out = models.apply(out, {"images": bool(opts["vision"])})
+        if isinstance(opts.get("lora"), str):
+            p = models.lora_resolve(self.models_root(), opts["lora"])
+            if p is None:
+                out.pop("lora", None)
+            else:
+                prev = out.get("lora") if isinstance(out.get("lora"), dict) else {}
+                out["lora"] = {**prev, "file": str(p), "default": False}
+            out["args"] = models.lora_args(out, list(out.get("args") or []))
         return out
 
     def load_options_loaded(self) -> dict:
         """The "load-options" the engine running now was actually loaded with (the compare's "loaded" side): vision
         from the Service's encoder or the engine's own tower (its INFO vision= - "off" is none), HY4_PP from the
         environment it was spawned with (StrataEngine keeps the spawn tuple; an engine without one - the mock - was
-        spawned with none, and none means off)."""
+        spawned with none, and none means off), lora as the adapter path in the live slot."""
         info = getattr(self.engine, "info", None) or {}
         tower = info.get("vision")
         spawn = getattr(self.engine, "spawn", None)
         env = spawn[4] if isinstance(spawn, tuple) and len(spawn) > 4 else None
         return {"vision": self.vision is not None or (tower is not None and str(tower) not in ("off", "0", "False")),
-                "HY4_PP": (env or {}).get("HY4_PP")}
+                "HY4_PP": (env or {}).get("HY4_PP"),
+                "lora": str(self._lora_path) if self._lora_path else None}
 
-    def _load_options_check(self, cfg: dict, desired: dict, tower: bool = False):
+    def _load_options_check(self, cfg: dict, desired: dict, tower: bool = False, running: bool = True):
         """The request's own errors, before anything is torn down: an impossible pair on an hy4 model (vision and
         HY4_PP together), and a model with no vision encoder at all (neither an mmproj file nor the engine's own
         tower) - both the 400 of load_options.conflict / vision_capability, not a silent half-applied reload.  The
@@ -4655,6 +4710,15 @@ class Service:
                 not load_options.vision_capability(bool(models.choices(cfg).get("images")), tower):
             raise ValueError("load-options: vision: this model has no vision encoder (neither an mmproj file nor the "
                              "engine's own tower)")
+        if "lora" in desired:
+            fam = models.family(cfg)
+            if fam not in models.LORA_FAMILIES or (fam == "qwen4moe" and
+                                                   (cfg.get("backend") or "cuda") not in models.QWEN4MOE_LORA_BACKENDS):
+                raise ValueError("load-options: lora: this model cannot take an output-head adapter (Qwen4 only)")
+            if isinstance(desired["lora"], str):
+                models.lora_resolve(self.models_root(), desired["lora"])   # (400: missing, wrong suffix, or outside)
+            elif desired["lora"] is True and models.lora_file(cfg) is None and (not running or self._lora_path is None):
+                raise ValueError("load-options: lora: true, but no adapter is loaded or configured for this model")
 
     def _load_options_remember(self, name: str, desired: dict | None):
         """Remember `desired` (None: nothing asked, none remembered) as the "load-options" of the config file `name`;
@@ -8742,8 +8806,16 @@ def make_handler(svc: Service):
             req.pop("load-options", None)
             return opts
 
+        def _take_lora(self, req: dict, opts: dict | None) -> dict | None:
+            """A string `lora` on a completion request names the adapter to hot-swap in ("" unloads) and turns this
+            request's use of it on; folded into `load-options` so both take one convergence path."""
+            if isinstance(req.get("lora"), str):
+                opts = {**(opts or {}), "lora": req["lora"]}
+                req["lora"] = req["lora"] != ""
+            return opts
+
         def _responses(self, req):
-            opts = self._take_options(req)                 # strict whitelist accepts the field; the server owns it
+            opts = self._take_lora(req, self._take_options(req))   # strict whitelist; the server owns the field
             owner = self._response_owner()
             try:
                 previous = req.get("previous_response_id")
@@ -8769,7 +8841,7 @@ def make_handler(svc: Service):
             sampling["_api"] = "openai"
             sampling["_usage"] = self._usage_who()
             sampling["_responses"] = True
-            svc.check_request(sampling)
+            svc.check_request(sampling, pending_lora=isinstance(opts, dict) and isinstance(opts.get("lora"), str))
             if opts is not None:
                 svc.load_options_apply(opts)               # the HTTP thread converges, also for background answers
             if req.get("background"):
@@ -8844,11 +8916,13 @@ def make_handler(svc: Service):
                     Path(emb).unlink(missing_ok=True)
 
         def _openai(self, req):
-            opts = self._take_options(req)                 # the field is ours: the translation layer never sees it
+            opts = self._take_lora(req, self._take_options(req))   # the fields are ours: the translation layer never sees them
             req = svc.with_shared(req, "openai")
             req["_api"] = "web" if req.get("strata_resume") is True else "openai"   # the Monitor's request table
             req["_usage"] = "web" if req["_api"] == "web" else self._usage_who()      # (Token usage: web vs a client)
-            svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
+            svc.check_request(req, pending_lora=isinstance(opts, dict) and isinstance(opts.get("lora"), str))
+            if opts is not None:
+                svc.load_options_apply(opts)               # before prepare's image turns and run's FIFO place
             messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
                                                      qwen4=getattr(svc.template, "qwen4", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
@@ -8861,8 +8935,6 @@ def make_handler(svc: Service):
                 extra = svc.mcp.template_tools(exclude=own)       # the request's own tools win a name clash
                 use_mcp = bool(extra)
                 tools = (tools or []) + extra or None
-            if opts is not None:
-                svc.load_options_apply(opts)               # before prepare's image turns and run's FIFO place
             turn_mark("prepare_start")
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
             turn_mark("prepared")

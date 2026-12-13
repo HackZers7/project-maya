@@ -53,6 +53,23 @@ class Parse(unittest.TestCase):
         body = {"load-options": {"vision": True}, "model": "hy4-flash", "HY4_PP": True}
         self.assertEqual(LO.parse(body), {"vision": True})
 
+    def test_lora_accepts_booleans_and_paths(self):
+        for value in (True, False, "adapters/fix.gguf", ""):
+            with self.subTest(value=value):
+                self.assertEqual(LO.parse({"load-options": {"lora": value}}), {"lora": value})
+
+    def test_lora_rejects_non_boolean_non_string_values(self):
+        for value in (1, 0, None, ["a.gguf"]):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError) as cm:
+                    LO.parse({"load-options": {"lora": value}})
+                self.assertIn("lora", str(cm.exception))
+
+    def test_lora_alone_does_not_force_a_full_reload(self):
+        self.assertFalse(LO.needs_reload({"lora": "adapters/fix.gguf"}, {"lora": None}))
+        self.assertFalse(LO.needs_reload({"lora": False}, {"lora": "adapters/fix.gguf"}))
+        self.assertTrue(LO.needs_reload({"vision": True, "lora": "adapters/fix.gguf"}, {"vision": False}))
+
 
 class Merge(unittest.TestCase):
     def test_none_friendly(self):
@@ -140,7 +157,7 @@ class Compare(unittest.TestCase):
 
 class Family(unittest.TestCase):
     def test_constants(self):
-        self.assertEqual(LO.KEYS, ("vision", "HY4_PP"))
+        self.assertEqual(LO.KEYS, ("vision", "HY4_PP", "lora"))
         self.assertEqual(LO.HY4_FAMILY, "hy4")
 
     def test_vision_capability(self):

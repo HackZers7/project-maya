@@ -1831,9 +1831,18 @@ qwen4-35b-a3b-multilingual-fix.gguf` and checks its sha256 against the pin in `d
 message when the file is missing or another version. The knob is strictly `off` or `on` - it names no path. The
 Models page shows no switch without a file on disk.
 
+On OpenAI's `/v1/chat/completions`, `lora` also takes an adapter path string (or `""` to
+unload): the running engine swaps or clears the adapter between requests (`LORA <path>` / `LORA OFF`, one active
+slot) without reloading the base model. The path must be an existing `.gguf` inside a configured models folder;
+anything outside it (or through an escaping symlink) is a 400, and a file the engine refuses leaves the previous
+adapter active (422). A later `"lora": true` uses whichever adapter is in the slot. Runtime swaps live in memory
+only: the config and `MAYA_QWEN4_LORA` are untouched, and a restart returns to the startup setting. The same choice
+is available as `lora` inside `load-options` (below).
+
 | Setting | Default | |
 | --- | --- | --- |
-| `lora` (request field) | the model's default | `true` / `false`; `true` needs a loaded adapter (else a 400) |
+| `lora` (request field) | the model's default | `true` / `false` (a loaded adapter, else 400), `"<path>.gguf"` (hot-swap and use), `""` (unload and run stock) |
+| `load-options.lora` | none | `true` / `false` / `"<path>.gguf"` / `""`; hot-swaps when no other option needs a reload |
 | `--lora-default on\|off` (engine) | on (the startup flag) | off: loaded, taken only for requests with `lora=1` |
 | `MAYA_QWEN4_LORA` (container) | off | on: the pinned adapter loaded, the page default on |
 
@@ -1845,14 +1854,16 @@ top-level body key, `load-options` (a JSON object). It is accepted on `POST /mod
 Maya's model API (`/api/chat`, `/api/generate`) do not take it: there the key is not read and has no effect, as before. On the
 completion routes the options apply to the model the server has loaded - no per-request model choice is added.
 
-The object's keys are a strict, closed list: `vision` and `HY4_PP` today; extending it is an explicit code change. An
-unknown key is a 400. A value is strictly the JSON `true` or `false`; a string, a number or `null` is a 400, and so is
-`load-options` itself when it is not an object. Validation runs before any reload, on every route that takes the field.
+The object's keys are a strict, closed list: `vision`, `HY4_PP` and `lora`; extending it is an explicit code change.
+An unknown key is a 400. `vision` and `HY4_PP` take strictly the JSON `true` or `false`; `lora` takes a JSON boolean
+or an adapter path string (`""` unloads). A number, `null` or `load-options` itself when it is not an object is a 400.
+Validation runs before any reload, on every route that takes the field.
 
 | Key | `true` | `false` |
 | --- | --- | --- |
 | `vision` | the model's vision tower must be active: the engine's own tower or the server's encoder | a text-only load: no vision |
 | `HY4_PP` | the Hy4 engine is spawned with `HY4_PP=1` (the two-GPU pipeline; it still stays off, with its `INFO PP: off (<reason>)` line, where a load-time gate does not hold) | the engine keeps PP off |
+| `lora` (Qwen4) | keeps/loads the configured adapter | does not change the loaded slot (`""` unloads it, `"<path>.gguf"` swaps it in) |
 
 Both keys also reach the engine as environment variables (`HY4_VISION` and `HY4_PP`, `1`/`0`): maya-hy4 reads
 `HY4_VISION` as `--vision`'s default, and a vision the server runs itself (the mmproj encoder) flips config-side, the
@@ -1872,7 +1883,9 @@ endpoint keeps its background swap and its status answer. A request whose set al
 restarts nothing.
 
 If the reload fails, both the engine and the desired set go back to their pre-request values: the initiating request
-gets a 5xx, and later requests keep running on the old parameters - there is no automatic retry.
+gets a 5xx, and later requests keep running on the old parameters - there is no automatic retry. When only `lora`
+diverges (and the engine is running), the server sends `LORA <path>` or `LORA OFF` between requests instead of
+restarting the process; a refused adapter is a 422 and leaves the previous adapter and desired set in place.
 
 Two requests are a 400 before any reload:
 

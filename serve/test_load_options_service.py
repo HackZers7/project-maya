@@ -37,6 +37,8 @@ class SpawnEngine(MockEngine):
         super().__init__(tokenizer, script, max_context=32768)
         self.spawn = ("maya", ["--serve"], None, None, dict(env or {}))   # (exe, args, cwd, log, env) as StrataEngine
         self.restarts = 0
+        self.commands = []
+        self.command_error = None
 
     def alive(self) -> bool:
         return True
@@ -46,6 +48,15 @@ class SpawnEngine(MockEngine):
 
     def restart(self):
         self.restarts += 1
+
+    def command(self, line: str, expect: str, timeout: float = 60.0) -> str:
+        self.commands.append(line)
+        if self.command_error is not None:
+            raise ValueError(self.command_error)
+        return "LORA OK off" if line == "LORA OFF" else "LORA OK rank=4 scale=2"
+
+    def set_lora(self, path) -> str:
+        return self.command("LORA " + (str(path) if path is not None else "OFF"), expect="LORA OK")
 
 
 class Harness(unittest.TestCase):
@@ -301,11 +312,126 @@ class Rollback(Harness):
         self.assertTrue(self.svc.load_options_loaded()["vision"])
 
 
+def qwen4_cfg(d: Path, name="maya-qwen4-maya-xs.json", models_dir: Path | None = None) -> Path:
+    d.mkdir(parents=True, exist_ok=True)
+    weights = models_dir or d
+    cfg = {"exe": "/b/maya-qwen4moe", "args": ["--gguf", str(weights / "Qwen4" / "model.gguf")],
+           "model_name": "qwen4-35b-a3b", "backend": "cpu", "vision": {"mmproj": "/v/mmproj.gguf"},
+           "installer": {"family": "qwen4moe", "models_dir": str(weights), "written": "2026-12-13 10:00"}}
+    p = d / name
+    p.write_text(json.dumps(cfg, indent=1))
+    return p
+
+
+class LoraHotSwap(Harness):
+    """A Qwen4 model: changing only `lora` sends the engine's LORA control line under the FIFO instead of respawning."""
+
+    def setUp(self):
+        super().setUp()
+        self.models = self.d / "models"
+        self.qcfg = qwen4_cfg(self.d / "configs", models_dir=self.models)
+        self.svc.config_path = str(self.qcfg)
+        self.svc.engine.info = {}
+        self.adapters = self.models / "LPFchan"
+        self.adapters.mkdir(parents=True)
+        self.a = self.adapters / "a.gguf"
+        self.b = self.adapters / "b.gguf"
+        self.a.write_bytes(b"adapter a")
+        self.b.write_bytes(b"adapter b")
+
+    def test_hot_swap_and_unload_without_a_respawn(self):
+        old = self.svc.engine
+        self.assertEqual(self.svc.load_options_apply({"lora": str(self.a)}), {"lora": str(self.a)})
+        self.assertIs(self.svc.engine, old)
+        self.assertEqual(self.spawned, [])
+        self.assertEqual(old.commands, [f"LORA {self.a}"])
+        self.assertEqual(old.info.get("lora"), 1)
+
+        # the same file again is a no-op
+        self.svc.load_options_apply({"lora": str(self.a)})
+        self.assertEqual(old.commands, [f"LORA {self.a}"])
+
+        self.svc.load_options_apply({"lora": str(self.b)})
+        self.assertEqual(old.commands, [f"LORA {self.a}", f"LORA {self.b}"])
+
+        self.assertEqual(self.svc.load_options_apply({"lora": ""}), {"lora": ""})
+        self.assertEqual(old.commands, [f"LORA {self.a}", f"LORA {self.b}", "LORA OFF"])
+        self.assertIsNone(old.info.get("lora"))
+        self.assertEqual(self.spawned, [])
+
+    def test_paths_outside_the_models_folders_are_refused(self):
+        outside = self.d / "outside.gguf"
+        outside.write_bytes(b"adapter")
+        link = self.adapters / "escape.gguf"
+        link.symlink_to(outside)
+        for bad in (str(outside), "../outside.gguf", str(link), str(self.adapters / "missing.gguf"),
+                    str(self.a) + ".txt", "~maya_no_such_user/adapter.gguf"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.svc.load_options_apply({"lora": bad})
+        self.assertEqual(self.svc.engine.commands, [])
+        self.assertEqual(self.svc._load_options, {})
+
+    def test_a_path_relative_to_the_models_folder_resolves(self):
+        self.assertEqual(self.svc.load_options_apply({"lora": "LPFchan/a.gguf"}), {"lora": "LPFchan/a.gguf"})
+        self.assertEqual(self.svc.engine.commands, [f"LORA {self.a}"])
+
+    def test_lora_false_leaves_the_loaded_adapter_in_the_slot(self):
+        self.svc.load_options_apply({"lora": str(self.a)})
+        self.assertEqual(self.svc.load_options_apply({"lora": False}), {"lora": False})
+        self.assertEqual(self.svc.engine.commands, [f"LORA {self.a}"])
+        self.assertEqual(self.svc.engine.info.get("lora"), 1)
+
+    def test_lora_true_for_another_model_checks_the_targets_adapter_not_the_running_slot(self):
+        other_qwen = qwen4_cfg(self.d / "configs", name="maya-qwen4-other.json", models_dir=self.models)
+        self.svc.load_options_apply({"lora": str(self.a)})       # the running model has a slot adapter; its cfg has none
+        with self.assertRaises(ValueError):
+            self.svc.load_options_set(other_qwen.name, {"lora": True})
+        data = json.loads(other_qwen.read_text())
+        data["lora"] = {"file": str(self.a), "default": False}
+        other_qwen.write_text(json.dumps(data))
+        self.assertEqual(self.svc.load_options_set(other_qwen.name, {"lora": True}), {"lora": True})
+
+    def test_non_qwen4_model_refuses_lora_options(self):
+        self.svc.config_path = str(self.cfg)           # the GLM fixture
+        with self.assertRaises(ValueError) as cm:
+            self.svc.load_options_apply({"lora": str(self.a)})
+        self.assertIn("lora", str(cm.exception))
+        self.assertEqual(self.svc.engine.commands, [])
+        self.assertEqual(self.svc._load_options_map, {})
+
+    def test_a_failed_swap_keeps_the_previous_adapter_and_options(self):
+        self.svc.load_options_apply({"lora": str(self.a)})
+        self.svc.engine.command_error = "lora: the table does not fit"
+        with self.assertRaises(SV.JobError) as cm:
+            self.svc.load_options_apply({"lora": str(self.b)})
+        self.assertEqual(cm.exception.status, 422)
+        self.assertEqual(self.svc.engine.commands, [f"LORA {self.a}", f"LORA {self.b}"])
+        self.assertEqual(self.svc._load_options, {"lora": str(self.a)})
+        self.assertEqual(self.svc.engine.info.get("lora"), 1)
+
+    def test_a_reload_for_another_option_spawns_with_the_requested_adapter(self):
+        self.svc.load_options_apply({"HY4_PP": True, "lora": str(self.a)})
+        self.assertEqual(len(self.spawned), 1)
+        args = self.spawned[0][0]["args"]
+        self.assertIn("--lora", args)
+        self.assertEqual(args[args.index("--lora") + 1], str(self.a))
+        self.assertEqual(args[args.index("--lora-default") + 1], "off")
+        self.assertEqual(self.svc.engine.commands, [])
+
+    def test_an_unloaded_engine_spawns_with_the_adapter_instead_of_a_pipe_command(self):
+        self.svc.engine.alive = lambda: False
+        self.svc.load_options_apply({"lora": str(self.a)})
+        self.assertEqual(self.svc.engine.commands, [])
+        self.assertEqual(len(self.spawned), 1)
+        args = self.spawned[0][0]["args"]
+        self.assertEqual(args[args.index("--lora") + 1], str(self.a))
+
+
 class Loaded(Harness):
     def test_the_loaded_state_reads_the_engine_spawn_and_the_tower(self):
         """The compare's "loaded" side: vision from the Service's encoder or the engine's own tower (INFO vision=off
         is none), HY4_PP from the environment the engine was spawned with."""
-        self.assertEqual(self.svc.load_options_loaded(), {"vision": False, "HY4_PP": None})
+        self.assertEqual(self.svc.load_options_loaded(), {"vision": False, "HY4_PP": None, "lora": None})
         self.svc.engine.spawn = ("maya", ["--serve"], None, None, {"HY4_PP": "1"})
         self.assertEqual(self.svc.load_options_loaded()["HY4_PP"], "1")
         self.svc.engine.info = {"vision": "hy4"}

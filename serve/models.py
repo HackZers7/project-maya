@@ -2391,6 +2391,29 @@ def models_dirs(root: Path) -> list:
     return out
 
 
+def lora_resolve(root: Path, value: str) -> Path | None:
+    """A request's runtime LoRA path (Qwen4): "" unloads (None); anything else must be an existing .gguf inside one
+    of the setup's model folders (models_dirs), so an API caller cannot point the engine at an arbitrary file or
+    escape through a symlink."""
+    if value == "":
+        return None
+    try:
+        raw = Path(value).expanduser()
+    except (RuntimeError, OSError, ValueError) as e:
+        raise ValueError(f"lora: bad adapter path {value!r}: {e}") from None
+    allowed = models_dirs(root)
+    if raw.is_absolute():
+        p = _res(raw)
+    else:
+        candidates = [d / raw for d in allowed]
+        p = next((r for r in (_res(c) for c in candidates) if r is not None and r.is_file()), _res(raw))
+    if p is None or p.suffix.lower() != ".gguf" or not p.is_file():
+        raise ValueError(f"lora: no .gguf adapter file at {value!r}")
+    if not any(_within(p, d) for d in allowed):
+        raise ValueError(f"lora: {value!r} is outside the models folders")
+    return p
+
+
 def _has_pack(p: Path) -> bool:
     """A pack Maya built is in `p` (or `p` is one), two folders deep at most."""
     try:

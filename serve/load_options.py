@@ -2,49 +2,53 @@
 the sticky desired state kept per model, the engine environment it exports, and the semantic compare that decides a
 reload - all the pure parts, no server, no engine.
 
-The field is a JSON object in the request body whose keys are a strict whitelist (KEYS) and whose values are strictly
-JSON booleans; anything else is the request's own error, before any reload work runs.  Semantics, in short:
+The field is a JSON object in the request body whose keys are a strict whitelist (KEYS): vision and HY4_PP take JSON
+booleans, and lora (Qwen4's output-head adapter) takes a boolean or an adapter path string ("" unloads); anything
+else is the request's own error, before any reload work runs.  Semantics, in short:
 
-  parse(req)          the body's "load-options" as {vision: bool, HY4_PP: bool} - only the keys the body carries -
-                      or None when it carries none.  A bad field raises ValueError (the server maps it to 400).
+  parse(req)          the body's "load-options" as {vision: bool, HY4_PP: bool, lora: bool | str} - only the keys
+                      the body carries - or None when it carries none.  A bad field raises ValueError (400).
   merge(stored, incoming)   the sticky desired set: the stored keys with the incoming ones over-written, as a new
                       dict (a request without the field leaves the desired state as it is; rolling back is an
-                      explicit request with the opposite boolean).
+                      explicit request with the opposite value).
   export_env(opts)    the engine environment the options call for: HY4_PP and HY4_VISION as "1"/"0", each only when
                       its key is present (the engine keeps PP off with the variable unset, and reads HY4_VISION as
                       --vision's default - an engine that has no such option ignores it).  vision is additionally
                       handled config-side (models.apply), so a family whose vision is the server's own encoder -
-                      which no engine variable could reach - flips too.
-  needs_reload(desired, loaded)   a semantic compare, not a textual one: does any key the request asked for
-                      diverge from the loaded state (`loaded`: the same shape, describing what actually runs)?
-                      A key absent from the desired set is not enforced.  Equivalences: unset HY4_PP means PP off,
-                      unset or false vision means no vision.
+                      which no engine variable could reach - flips too.  lora exports no variable: the server
+                      hot-swaps it in place, or sets cfg["lora"] when a reload is needed anyway.
+  needs_reload(desired, loaded)   a semantic compare over the launch-time options (vision, HY4_PP): a lora-only
+                      change never forces a reload.  A key absent from the desired set is not enforced.  Equivalences:
+                      unset HY4_PP means PP off, unset or false vision means no vision.
   conflict(hy4, desired)     hy4 cannot have both: the engine turns PP off when a vision tower is loaded, so
-                      asking for both is the request's error, not a silent half-application.
+                      asking for both is the request's error, not a silent half-applied reload.
 
 Nothing here imports the server: the module is importable (and testable) on its own.  serve/server.py does the I/O
 and owns the per-model map and the reload; this is its vocabulary.
 """
 from __future__ import annotations
 
-KEYS = ("vision", "HY4_PP")    # the strict whitelist: extending it is an explicit code change
+KEYS = ("vision", "HY4_PP", "lora")    # the strict whitelist: extending it is an explicit code change
 HY4_FAMILY = "hy4"
 
 
 def parse(req: dict | None) -> dict | None:
-    """The body's "load-options": the whitelisted keys it carries, their values as Python bools - or None when the
-    body has no such field (an explicit {} is a present field that asks for nothing, not None).  A field that is not
-    an object, an unknown key, or a value that is not a JSON boolean raises ValueError naming it (the server's 400)."""
+    """The body's "load-options": the whitelisted keys it carries - or None when the body has no such field (an
+    explicit {} is a present field that asks for nothing, not None).  vision and HY4_PP are strictly JSON booleans;
+    lora is a JSON boolean or a string path ("" unloads).  Anything else raises ValueError naming it (400)."""
     if not isinstance(req, dict) or "load-options" not in req:
         return None
     opts = req["load-options"]
     if not isinstance(opts, dict):
-        raise ValueError(f"load-options: an object of {', '.join(KEYS)} - true or false, not {type(opts).__name__}")
+        raise ValueError(f"load-options: an object of {', '.join(KEYS)}, not {type(opts).__name__}")
     out = {}
     for key, value in opts.items():
         if key not in KEYS:
             raise ValueError(f"load-options: {key} is not an option ({', '.join(KEYS)})")
-        if not isinstance(value, bool):      # (strictly a JSON boolean: 1 or "true" is not one)
+        if key == "lora":
+            if not isinstance(value, (bool, str)) or "\x00" in (value if isinstance(value, str) else ""):
+                raise ValueError(f"load-options: lora: true, false or an adapter path, not {value!r}")
+        elif not isinstance(value, bool):    # (strictly a JSON boolean: 1 or "true" is not one)
             raise ValueError(f"load-options: {key}: true or false, not {value!r}")
         out[key] = value
     return out
@@ -74,13 +78,16 @@ def export_env(opts: dict | None) -> dict:
 
 
 def needs_reload(desired: dict | None, loaded: dict | None) -> bool:
-    """Does any key the request asked for diverge from the loaded state (the same shape, describing what actually
-    runs)?  A key absent from the desired set is not enforced: if the client never sent HY4_PP, the engine runs with
-    whatever it has.  Equivalences: unset HY4_PP means PP off, unset or false vision means no vision."""
+    """Does any launch-time key the request asked for diverge from the loaded state?  `lora` never forces a reload:
+    the server swaps it in the running engine.  A key absent from the desired set is not enforced: if the client
+    never sent HY4_PP, the engine runs with whatever it has.  Unset HY4_PP means PP off, unset/false vision means no
+    vision."""
     if not desired:
         return False
     loaded = loaded or {}
     for key, want in desired.items():
+        if key == "lora":
+            continue
         if key == "vision":
             if bool(want) != bool(loaded.get("vision")):     # (None and False are both: no vision)
                 return True
