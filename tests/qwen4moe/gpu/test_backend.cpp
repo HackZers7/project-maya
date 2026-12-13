@@ -1113,6 +1113,59 @@ void test_multi_gpu(const std::string & name) {
     std::printf("%s: multi-GPU (%d emu devices) auto/manual/boundary/pipeline/state_io/restore/window/MTP/hybrid ok\n",
                 name.c_str(), n_emu);
 }
+
+// --tp 2: TP uploads its own sharded weights (plan_ holds no host expert tables) and runs with a KV streaming
+// window smaller than the prompt so pages spill to pinned RAM and stream back. Prompt rows and greedy decode
+// tokens must match the 1-GPU run.
+void test_tp_parity(const std::string & name) {
+    int n_emu = 0;
+    CHECK(hipGetDeviceCount(&n_emu) == hipSuccess, "tp: hipGetDeviceCount");
+    if (n_emu < 2) {
+        return;
+    }
+    std::unique_ptr<q4::model> m = q4::model::load("bench/qwen4moe/" + name + ".gguf");
+    const int64_t              V = m->hp().n_vocab;
+    std::vector<int32_t>       prompt(48);
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        prompt[i] = (int32_t) ((i * 13 + 5) % (size_t) V);
+    }
+    auto run = [&](int tp, std::vector<int32_t> & toks, std::vector<float> & logits) {
+        q4::gpu_backend_options o;
+        o.n_ctx        = 128;
+        o.n_seq_max    = 1;
+        o.n_ubatch     = 16;
+        o.kv_type      = "f16";
+        o.repeatable   = true;
+        o.mtp          = m->has_mtp();
+        o.devices      = {0};
+        o.tp           = tp;
+        if (tp > 1) {
+            o.devices       = {0, 1};
+            o.kv_streaming  = "on";
+            o.kv_resident   = 32;
+        }
+        auto          be = q4::make_gpu_backend(*m, o);
+        const int32_t s  = be->seq_new();
+        logits           = append(*be, s, prompt, q4::logits_mode::last);
+        int32_t cur      = greedy(logits, V);
+        toks.push_back(cur);
+        for (int step = 0; step < 4; ++step) {
+            const std::vector<float> row = append(*be, s, {cur}, q4::logits_mode::last);
+            logits.insert(logits.end(), row.begin(), row.end());
+            cur = greedy(row, V);
+            toks.push_back(cur);
+        }
+    };
+    std::vector<int32_t> t1, t2;
+    std::vector<float>   l1, l2;
+    run(1, t1, l1);
+    run(2, t2, l2);
+    CHECK(t2 == t1, "tp: 2-GPU TP decode tokens differ from 1-GPU");
+    const row_cmp ctp = compare(l2, l1, V);
+    // Sharded GEMMs + the AllReduce change the fp32 summation order: allow a few ULPs, but never a different token.
+    CHECK(ctp.maxr < 1e-4f, "tp: 2-GPU TP logits differ from 1-GPU (rel=%.2e maxr=%.2e)", ctp.rel, ctp.maxr);
+    std::printf("  tp: 2-GPU TP + KV streaming matches 1-GPU (%zu prompt tokens)\n", prompt.size());
+}
 #endif
 
 // --repeatable is the canonical path whatever MAYA_Q4_GPU_SCALE says and whatever unit count the device reports
@@ -3406,6 +3459,7 @@ int main(int argc, char ** argv) {
     if (multi_only) {
         try {
             test_multi_gpu(names[0]);
+            test_tp_parity("q4tiny-full");
         } catch (const std::exception & e) {
             CHECK(false, "multi: %s", e.what());
         }
@@ -3424,6 +3478,7 @@ int main(int argc, char ** argv) {
             test_fitq_selfcheck_scope();
             test_budget(names[0]);
             test_multi_gpu(names[0]);
+            test_tp_parity("q4tiny-full");
         } catch (const std::exception & e) {
             CHECK(false, "budget/multi: %s", e.what());
         }

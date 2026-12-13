@@ -342,7 +342,7 @@ Q4_DEV void q4k_gdn_wy_mat_bf16(const q4_item & it, unsigned char * lds, const q
     }
     q4_sync(it);
 
-    // Compact block layout inside q4a_gdn_wy_block(128) = 20608 floats (all offsets 16B aligned for cp.async16):
+    // Compact block layout of q4kf_gdn_wy_block = 14464 floats (all offsets 16B aligned for cp.async16):
     //   Wk_bf16 [64][128] u16 (4096 f32) | Wq_bf16 [64][64] u16 (2048 f32) | Uv [64][128] f32 (8192) | eG [64] | dC [64]
     float *    blk = a.wy + ((uint64_t) c_loc * (uint64_t) Hv + (uint64_t) h) * q4kf_gdn_wy_block;
     uint16_t * Wk  = reinterpret_cast<uint16_t *>(blk);

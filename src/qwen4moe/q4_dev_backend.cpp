@@ -1689,7 +1689,7 @@ class dev_backend final : public q4::backend {
         // (the CPU lane serves steps of 8 inputs or fewer only; a pipelined micro-batch is larger, so the lane being
         // on for short steps is no reason to read a prompt one card at a time: pipe_step_prep switches it off there)
         const bool any_host_sel = parts_[0].f.host_sel;
-        const bool can_pipe = n_dev_ > 1 && pipe_mb_env_ != 0 && pipe_slots_ >= 2 && hop_cap_ > 0 && !all &&
+        const bool can_pipe = tp_n_ <= 1 && n_dev_ > 1 && pipe_mb_env_ != 0 && pipe_slots_ >= 2 && hop_cap_ > 0 && !all &&
                               (!want_argmax || split_head_) && !opt.verify_window && !any_host_sel &&
                               !(ablate_on && q4::ablate_capture_on()) && tap_ids_.empty();
         int64_t pipe_mb = 0;
@@ -7909,6 +7909,13 @@ class dev_backend final : public q4::backend {
         parts_[0].il1      = (int32_t) hp.n_layer;
         q4_mem_split ms;
         const q4_mem_need need = dev_need(parts_[0], lay.bytes, kv_bytes);
+        // TP uploads every weight itself into tp_plan_, so plan_ carries no host-managed expert tables; it still
+        // needs the model and device count for q4_expert_tiers (which backs KV map_alloc and reports no RAM/drive
+        // tier in TP mode).
+        plan_.m         = &m_;
+        plan_.n_dev     = tp_n_;
+        plan_.n_layer   = hp.n_layer;
+        plan_.n_planned = 0;
         tiers_.reset(new q4_expert_tiers(*ops_, plan_, Tc_, ms.hot, opt_.lane_threads, UINT64_MAX,
                                          opt_.direct_io || knobs.direct_io));
 
@@ -8015,7 +8022,7 @@ class dev_backend final : public q4::backend {
             }
         }
         f_.page_tab = static_cast<int32_t *>(take(b_ptab, "the KV page table"));
-        upload_pages(true);
+        // setup_tp_parts() uploads the page table once every TP rank's part exists (pf(1..) reads tp_parts_).
         f_.dev_i32  = static_cast<int32_t *>(take(b_i32, "the step's expert columns"));
         f_.dev_nsel = static_cast<int32_t *>(take((uint64_t) Tc_ * sizeof(int32_t), "the QSA selection counts"));
         f_.cell_pos = static_cast<int32_t *>(take(cpos, "the sequences' cell positions"));

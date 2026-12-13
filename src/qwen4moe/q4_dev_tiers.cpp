@@ -1953,6 +1953,9 @@ void q4_expert_tiers::write_table(const q4_launch & l, table & t) {
 }
 
 void q4_expert_tiers::prepare(const q4_launch & l, int il, const int32_t * sel, int64_t n, bool count_picks) {
+    if (n_planned_ == 0) {
+        return;  // TP mode: every expert is in VRAM and plan_ holds no host-managed expert tables
+    }
     if (il < 0 || (uint32_t) il >= n_planned_) {
         throw error("q4_expert_tiers: layer " + std::to_string(il) + " is not planned");
     }

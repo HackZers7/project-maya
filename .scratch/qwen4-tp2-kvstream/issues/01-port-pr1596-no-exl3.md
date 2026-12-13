@@ -56,6 +56,19 @@ shared code paths reconciled with upstream v1.2.12.
   number formatting and the vision idle-unload trio). Python `tools` suite: 1671 tests, 6 errors — identical to
   the pre-merge `main` baseline (missing optional modules and the pre-existing `test_setup_hy4` nesting error).
 - Clean-room guard: `result: OK, no violations`. Parity inventory: `parity: clean`.
-- CUDA kernel compilation (`gpu_compile_check.sh`) and live GPU runs could not be executed on this host (no
-  `nvcc` or GPU). Building the CUDA container and running a live `--tp 2` + `--kv-streaming` check on the target
-  GPUs remains the deployment-side verification step.
+
+## Real-GPU verification (RTX 3090 sm_86 + RTX 5090 sm_120, CUDA 13.0, Qwen4-35B-A3B UD-Q5_K_XL)
+
+- Built `maya-qwen4moe` for `86;120` in the CUDA 13 container; 134/134 `ctest` tests passed on the real GPUs,
+  plus `q4_real_tiers --same-bits` and the new `test_tp_parity` regression test.
+- Built and checked `project-maya-verify:1.2.12-cuda13` via `docker/build.sh`, then ran the entrypoint with the
+  production `.env`: fresh config generation, the LoRA sha256 pin, ablation, vision (`mmproj-F16.gguf`), KV
+  streaming (`q8`, 32768 resident), `/v1/chat/completions` and `/metrics` all work. With the calibrated config
+  (TP=1 on the RTX 5090, all 10240 experts in VRAM), prefill measured 97–103 tok/s and decode 151–154 tok/s
+  (80–93% MTP draft acceptance) with coherent English, math, log-analysis and Russian answers.
+- Fixed three real-hardware `--tp 2` bugs: `q4_expert_tiers` built with a null `plan_.m`, `upload_pages()`
+  running before `setup_tp_parts()` populated `tp_parts_`, the layer-split pipeline (`can_pipe`) engaging in TP
+  mode, and the BF16 GDN WY scratch sized in halfwords instead of floats (`gdn_wy_tc(bf16): invalid scratch`).
+- Remaining gap: on the mixed RTX 3090 + RTX 5090 pair, `--tp 2` with fast kernels enabled still produces
+  corrupted output (with `--repeatable`, or with `ATTN_FAST` / `PLE_FAST` / `HEAD_FAST` / `TC_PREFILL` disabled,
+  it matches `--tp 1`). Production on this host stays on `MAYA_QWEN4_TP=1` (the RTX 5090).
