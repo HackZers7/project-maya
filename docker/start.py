@@ -104,8 +104,8 @@ DEFAULTS = {
     "MAYA_QWEN4_KV_RESIDENT": "32768",     # the VRAM KV window, in context positions ("auto"/0/empty: the
                                            # engine's own sizing)
     "MAYA_QWEN4_CPU_THREADS": "",          # the CPU lane's worker threads ("" : the engine's calibrated pick)
-    "MAYA_QWEN4_PREFILL": "",              # the prompt chunk (--prefill, accepted under GLM's spelling by the
-                                           # engine): a number pins it; "" / "auto" leaves the flag out, so the
+    "MAYA_QWEN4_PREFILL": "",              # the prompt chunk (--prefill-chunk, the same flag the Models page
+                                           # writes): a number pins it; "" / "auto" leaves the flag out, so the
                                            # engine uses its calibrated pick (its calibration store, else the
                                            # backend's default). GLM's 16384 was measured for GLM on this split,
                                            # not for Qwen4 - a number here is an A/B experiment, not a copy
@@ -379,14 +379,16 @@ def manage_qwen4(cfg: str) -> None:
         args = set_flag(args, "--cpu-threads", int(env["MAYA_QWEN4_CPU_THREADS"]))
     else:
         args = set_flag(args, "--cpu-threads")
-    # the prompt chunk, like GLM's --prefill (the engine accepts that spelling as its own --prefill-chunk's
-    # alias): a number pins it, "" / "auto" leaves the flag out so the engine's calibrated pick is used -
-    # pinning "auto" would instead force the engine's hardcoded 512 over the calibration
+    # the prompt chunk (--prefill-chunk, the same flag the Models page reads and writes): a number pins it,
+    # "" / "auto" leaves the flag out so the engine's calibrated pick is used - pinning "auto" would instead
+    # force the engine's hardcoded 512 over the calibration. Older images wrote GLM's --prefill alias here;
+    # drop it so it cannot shadow the Models page's --prefill-chunk (the last flag wins in the engine).
+    args = set_flag(args, "--prefill")
     chunk = env["MAYA_QWEN4_PREFILL"].strip()
     if chunk and chunk.lower() not in ("auto", "0", "off"):
-        args = set_flag(args, "--prefill", int(chunk))
+        args = set_flag(args, "--prefill-chunk", int(chunk))
     else:
-        args = set_flag(args, "--prefill")
+        args = set_flag(args, "--prefill-chunk")
     # pictures: the engine reads the vision tower on the CPU (--mmproj), the shared MAYA_VISION
     # switch turns it on and off like GLM's and Hy4's; MAYA_QWEN4_VISION picks the projector
     # file's type at the model tree's root (mmproj-F16.gguf the default)

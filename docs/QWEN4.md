@@ -253,7 +253,8 @@ The Docker image (`docker/start.py`) keeps a managed `qwen4-35b-a3b` configurati
 the `MAYA_QWEN4_*` environment knobs ([SETTINGS.md](SETTINGS.md#qwen4-35b-a3b-maya-qwen4moe)): the GPU list and
 tensor-parallel width (`MAYA_QWEN4_GPUS`, `MAYA_QWEN4_TP`), the context and KV format (`MAYA_QWEN4_CONTEXT`,
 `MAYA_QWEN4_KV`), KV streaming (`MAYA_QWEN4_KV_STREAMING`, `MAYA_QWEN4_KV_RESIDENT`), the CPU lane's threads and
-prompt chunk (`MAYA_QWEN4_CPU_THREADS`, `MAYA_QWEN4_PREFILL`), vision (`MAYA_QWEN4_VISION` and `MAYA_VISION`),
+prompt chunk (`MAYA_QWEN4_CPU_THREADS`, `MAYA_QWEN4_PREFILL`, written as `--prefill-chunk` like the Models page),
+vision (`MAYA_QWEN4_VISION` and `MAYA_VISION`),
 the refusal direction (`MAYA_QWEN4_ABLATE`) and the LoRA adapter (`MAYA_QWEN4_LORA`).
 
 ## Not yet

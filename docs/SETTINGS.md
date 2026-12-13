@@ -1841,7 +1841,7 @@ from these container environment knobs (the image pins unsloth's `UD-Q5_K_XL`):
 | `MAYA_QWEN4_KV_STREAMING` | `on` | `--kv-streaming on\|off\|auto` |
 | `MAYA_QWEN4_KV_RESIDENT` | `32768` | `--kv-resident N` (`auto`, `0` or empty leaves the sizing to the engine) |
 | `MAYA_QWEN4_CPU_THREADS` | unset | `--cpu-threads N` for the CPU expert lane (empty: the engine's calibrated pick) |
-| `MAYA_QWEN4_PREFILL` | unset | `--prefill N` prompt chunk (empty or `auto`: the engine's calibrated pick) |
+| `MAYA_QWEN4_PREFILL` | unset | `--prefill-chunk N` prompt chunk, the same flag as the Models page's Prompt chunk setting (empty or `auto`: the engine's calibrated pick) |
 | `MAYA_QWEN4_VISION` | `F16` | `mmproj-<TYPE>.gguf` at the model tree's root (`F16`, `BF16` or `F32`); `MAYA_VISION=no` reads text only |
 | `MAYA_QWEN4_ABLATE` | `off` | `on`: load the refusal direction for every request (a request's `ablate` still overrides) |
 | `MAYA_QWEN4_LORA` | `off` | `on`: load the pinned output-head LoRA adapter for every request (see below) |
