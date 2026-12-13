@@ -181,7 +181,7 @@ class Names(unittest.TestCase):
     def test_the_manifest_in_the_tree_pins_all_27_quants_and_the_setup_offers_26(self):
         man = S.load_manifest()                        # (Q.QWEN4_MANIFEST: what the setup and the catalog read)
         self.assertTrue(S.published(man))
-        self.assertEqual(man["revision"], "400b9113d44de8dfb8541a690aebbeaf8f597d3b")
+        self.assertEqual(man["revision"], "3260a77d6f04ad2a5b227b1915b6a1d148140fad")
         self.assertEqual(S.listed(man), list(S.OFFERED))                     # (BF16: pinned, not offered)
         self.assertNotIn("BF16", S.listed(man))
         self.assertEqual(len(S.listed(man)), 27)

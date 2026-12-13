@@ -8866,7 +8866,7 @@
    {
     "path": "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf",
     "size": 30450999392,
-    "sha256": "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d",
+    "sha256": "106ea147064cf7844dd3c078c294542cdf71280bb71cd9fed33a3cfebbf41f33",
     "tensors": 911,
     "types_fnv1a64": "207e3ab9dc47df35"
    },

@@ -16,7 +16,7 @@ switches the server to it (a 503 + Retry-After answers while it restarts into th
 
 MAYA_MODEL is the model the server starts with and the bare /models/load (no name) loads:
 "glm-5.3-flash" (GLM's Maya-M quant), "hy4-flash" (Tencent's Hy4-Flash, AngelSlim's Q4_K_M) or
-"qwen4-35b-a3b" (Qwen4-35B-A3B, unsloth's UD-Q5_K_XL). Only one model runs at a time; switching
+"qwen4-35b-a3b" (Qwen4-35B-A3B, unsloth's UD-Q6_K_XL). Only one model runs at a time; switching
 no longer needs a container recreate - /models/load with the other model's name does it.
 All models' configurations are kept in /state and refreshed from MAYA_* at every start,
 so a runtime switch always lands on a current configuration.
@@ -89,7 +89,7 @@ DEFAULTS = {
     "MAYA_HY4_SLOT_DIR": "/data/slots-hy4",  # the slots folder (mounted from ./data/slots-hy4; empty: the
                                            # engine's default <pack>/slots, beside the GGUF shards)
     "MAYA_QWEN4_GPUS": "1",                # the card(s) maya-qwen4moe computes on, as nvidia-smi numbers them
-                                           # (1 = the RTX 5090 here; the 3090 cannot hold the 27.5 GB resident
+                                           # (1 = the RTX 5090 here; the 3090 cannot hold the 29.9 GB resident
                                            # model). The engine's backend places the model on the first listed
                                            # card alone, or splits the layers across two or more of them
     "MAYA_QWEN4_TP": "1",                  # 1 only: this engine has no tensor parallel (no --tp flag). The knob
@@ -283,7 +283,7 @@ def manage_hy4(cfg: str) -> None:
 
 
 def manage_qwen4(cfg: str) -> None:
-    """Qwen4-35B-A3B (unsloth's UD-Q5_K_XL): configuration managed at every start, like GLM's and
+    """Qwen4-35B-A3B (unsloth's UD-Q6_K_XL): configuration managed at every start, like GLM's and
     Hy4's. The engine is maya-qwen4moe (built into the image by the qwen4 build stage); the GGUF
     files are read in place, the engram table from the quant's own second part, the vision tower
     (mmproj-F16.gguf at the tree's root) runs on the CPU inside the engine. The kept config's file
@@ -303,11 +303,11 @@ def manage_qwen4(cfg: str) -> None:
     # the lora adapter MAYA_QWEN4_LORA=on pins: v3.2 of LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA, placed in
     # the models mount by hand (no setup downloads it). A file of another version fails the entrypoint.
     lora_sha256 = "b126f7b39ce909caab34ba9ab9eb5eb5d69d360bbd56f5367326f49e48979554"
-    quant = "UD-Q5_K_XL"    # the quant folder of the GGUF tree that runs (the one on this machine)
+    quant = "UD-Q6_K_XL"    # the quant folder of the GGUF tree that runs (the one on this machine)
     quant_dir = os.path.join(q4_root, quant)
     if not os.path.isdir(quant_dir):
         if env["MAYA_MODEL"] == "qwen4-35b-a3b":
-            sys.exit(f"[entrypoint] MAYA_MODEL=qwen4-35b-a3b, but {quant_dir} does not exist - the UD-Q5_K_XL "
+            sys.exit(f"[entrypoint] MAYA_MODEL=qwen4-35b-a3b, but {quant_dir} does not exist - the UD-Q6_K_XL "
                      "set must be there: the two GGUF shards (the model, and the n-gram table) and "
                      "mmproj-F16.gguf at the tree's root")
         say(f"[entrypoint] note: {quant_dir} does not exist - the Qwen4 configuration is not managed;"
@@ -351,7 +351,7 @@ def manage_qwen4(cfg: str) -> None:
         if env["MAYA_VISION"] != "yes":
             setup_args.append("--no-vision")
         run_setup(setup_args)
-        written = os.path.join(ROOT, "maya-qwen4-ud-q5_k_xl.json")
+        written = os.path.join(ROOT, "maya-qwen4-ud-q6_k_xl.json")
         if not os.path.isfile(written):
             sys.exit(f"[entrypoint] the setup finished without {written} - its output above says why")
         shutil.copy(written, cfg)
