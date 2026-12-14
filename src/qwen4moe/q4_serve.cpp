@@ -1663,6 +1663,7 @@ struct serve_session::impl {
             vo.gpu       = opt.vision_gpu;
             vo.gpu_device = opt.vision_device;
             vo.gpu_keep_free = opt.vision_keep_free;
+            vo.gpu_strict = opt.vision_gpu_strict;
             tower_.reset(new vision_tower(*opt.vision_proj, vo));
         }
         return *tower_;

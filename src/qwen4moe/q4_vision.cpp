@@ -710,7 +710,8 @@ std::vector<mmi1_picture> vision_read_mmi1(const std::string & path) {
 // --- the GPU runner (q4_vision_gpu.h) --------------------------------------------------------------------------------
 
 namespace {
-std::atomic<vision_gpu_fn> g_vision_gpu{nullptr};
+std::atomic<vision_gpu_fn>         g_vision_gpu{nullptr};
+std::atomic<vision_gpu_reserve_fn> g_vision_gpu_reserve{nullptr};
 }  // namespace
 
 void set_vision_gpu(vision_gpu_fn fn) {
@@ -719,6 +720,14 @@ void set_vision_gpu(vision_gpu_fn fn) {
 
 vision_gpu_fn vision_gpu() {
     return g_vision_gpu.load();
+}
+
+void set_vision_gpu_reserve(vision_gpu_reserve_fn fn) {
+    g_vision_gpu_reserve.store(fn);
+}
+
+vision_gpu_reserve_fn vision_gpu_reserve() {
+    return g_vision_gpu_reserve.load();
 }
 
 // --- the tower -----------------------------------------------------------------------------------------------------------
@@ -1052,6 +1061,9 @@ vision_output vision_tower::impl::run(const rgb_image & f0, const rgb_image & f1
                 return out;
             }
         }
+        if (opt.gpu_strict) {
+            throw error("the GPU vision tower cannot read the picture: " + gpu_error);
+        }
     }
 
     vecf cur((size_t) (N * E));
@@ -1363,6 +1375,11 @@ int32_t vision_tower::max_pixels() const {
 int64_t vision_tower::max_rows() const {
     const int64_t f = factor();
     return std::max<int64_t>(16384, 4 * ((int64_t) max_pixels() / (f * f)));
+}
+
+uint64_t vision_tower::gpu_reserve_bytes(int64_t max_rows) const {
+    const vision_gpu_reserve_fn fn = vision_gpu_reserve();
+    return fn ? fn(p_->gpu_model(), std::max<int64_t>(1, max_rows)) : 0;
 }
 
 image_size vision_tower::target_size(int32_t width, int32_t height) const {

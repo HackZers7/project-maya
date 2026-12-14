@@ -162,6 +162,13 @@ On an RTX 3090 a 1024 x 1024 picture takes about 0.9 s on the GPU instead of 75 
 For a standalone check, use `--encode-image` with the same projector, image and size twice, once with each setting.
 See [picture switches](qwen4moe/SWITCHES.md#pictures) and `q4_test_vision` for the CPU/GPU comparison.
 
+Per request, `load-options` (`POST /models/load`, `/v1/chat/completions`, `/v1/responses`) accepts
+`"vision-device": "cpu" | "gpu"` and `"ctx-size": <tokens>` alongside `"vision"`. Asking for `"gpu"` through
+`load-options` spawns the engine with `--vision-gpu-strict on`: the GPU tower's worst-case VRAM is reserved before the
+model and KV cache are placed, and a picture the GPU cannot read is an error rather than a silent CPU fallback.
+Both settings are sticky in memory until the server restarts and never rewrite the model's JSON config
+([load-options](SETTINGS.md#model-load-options-per-request-load-options)).
+
 ## Experts placed by use
 
 The model has 256 routed experts in each layer and uses 8 of them for a token. When your GPUs cannot hold all of them,

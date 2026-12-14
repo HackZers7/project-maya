@@ -631,8 +631,15 @@ bool vision_run(const q4::vision_gpu_model & m, const q4::vision_gpu_job & job, 
 
 namespace q4 {
 
+uint64_t vision_reserve_bytes(const vision_gpu_model & m, int64_t max_rows) {
+    // N = 4 patches per merged row; the FP22 plan is the larger of the two GEMM paths (tensor cores or canonical)
+    const int64_t rows = std::max<int64_t>(1, max_rows);
+    return plan_for(m, 4 * rows, rows, (int64_t) 128 << 20, true).total;
+}
+
 void register_vision_gpu() {
     set_vision_gpu(&vision_run);
+    set_vision_gpu_reserve(&vision_reserve_bytes);
 }
 
 }  // namespace q4

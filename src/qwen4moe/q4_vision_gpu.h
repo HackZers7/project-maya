@@ -80,6 +80,13 @@ using vision_gpu_fn = bool (*)(const vision_gpu_model & m, const vision_gpu_job 
 void          set_vision_gpu(vision_gpu_fn fn);
 vision_gpu_fn vision_gpu();
 
+// Worst-case arena bytes the GPU tower needs for a picture of up to max_rows merged tokens (N = 4 * max_rows
+// patches, the largest score tile and the FP22 buffers included), plus the weight-chunk staging slot. Used by
+// --vision-gpu-strict to reserve VRAM before the text model's memory plan is made.
+using vision_gpu_reserve_fn = uint64_t (*)(const vision_gpu_model & m, int64_t max_rows);
+void                 set_vision_gpu_reserve(vision_gpu_reserve_fn fn);
+vision_gpu_reserve_fn vision_gpu_reserve();
+
 // gpu/q4g_vision.cu: sets the runner (defined in the GPU builds and the emulation only; q4_main.cpp calls it in the CUDA
 // build, the HIP build compiles the runner but leaves it unregistered until it is measured on AMD hardware)
 void register_vision_gpu();

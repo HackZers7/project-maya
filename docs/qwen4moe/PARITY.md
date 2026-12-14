@@ -19,8 +19,8 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 
 - hy4: 50 flags here, 48 in the plan.
 - distinct flags: 266 here, 264 in the plan.
-- docs/SETTINGS.md: 773 rows of its setting tables name a setting (ds4 229, hy4 127, ik2 80, ling 1, maya 233, mm3 45, shared 58); 2 more name none and are not items (`Models page: Refusal ablation`, `load-options.lora`). 662 of the rows name an environment variable, 95 a flag (both: 3), 19 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (662).
-- Branches on a family, an engine_kind or an engine's program name: maya.py 144, serve/server.py 22, serve/models.py 56.
+- docs/SETTINGS.md: 773 rows of its setting tables name a setting (ds4 229, hy4 127, ik2 80, ling 1, maya 233, mm3 45, shared 58); 4 more name none and are not items (`Models page: Refusal ablation`, `load-options.lora`, `vision-device (Qwen4)`, `ctx-size (Qwen4)`). 662 of the rows name an environment variable, 95 a flag (both: 3), 19 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (662).
+- Branches on a family, an engine_kind or an engine's program name: maya.py 144, serve/server.py 24, serve/models.py 56.
 
 Rows: 117 (done 33, partial 23, planned 35, open 2, n/a 24).
 
@@ -549,7 +549,7 @@ ling's start switches (--no-cache-warm)
 This deployment's own server features the other engines share through the server, no engine parity item of maya-qwen4moe: the manage gate's extra client IPs (MAYA_MANAGE_ALLOW), the deferred start (MAYA_START_UNLOADED), the GLM ablation vector (the masked vendor prefix's _GLM_ABLATE settings), the per-request load-options (the vision and HY4_PP rows) and the family branches the local server code adds to Service.remodel, Service._load_options_check and maya_parts.make_vision
 
 - docs/SETTINGS.md: 4 rows: `MAYA_MANAGE_ALLOW`, `MAYA_START_UNLOADED`, `<masked>_GLM_ABLATE`, `vision`
-- Branches: 7 in `serve/server.py:Service._load_options_check`, `serve/server.py:Service.remodel`, `serve/server.py:maya_parts.make_vision`
+- Branches: 9 in `serve/server.py:Service._load_options_check`, `serve/server.py:Service.remodel`, `serve/server.py:maya_parts.make_vision`
 
 ### logit-bias
 
@@ -2657,6 +2657,8 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `serve/server.py` | `Service._save_context` | `"--ctx" in args[:-1] and models.family(cfg) == "ling" [family]` | ling | server-family |
 | `serve/server.py` | `Service._load_options_check` | `models.family(cfg) == load_options.HY4_FAMILY [family]` | - | local-server-features |
 | `serve/server.py` | `Service._load_options_check` | `fam not in models.LORA_FAMILIES or (fam == "qwen4moe" and (cfg.get("backend") or "cuda") not in models.QWEN4MOE_LORA_BACKENDS) [family]` | qwen4moe | local-server-features |
+| `serve/server.py` | `Service._load_options_check` | `key in desired and models.family(cfg) != "qwen4moe" [family]` | qwen4moe | local-server-features |
+| `serve/server.py` | `Service._load_options_check` | `running and (cfg.get("installer") or {}).get("family") == "qwen4moe" [family]` | qwen4moe | local-server-features |
 | `serve/server.py` | `Service._qwen4moe_guard` | `info.get("engine_kind") == "qwen4moe" [engine_kind]` | qwen4moe | server-apis |
 | `serve/server.py` | `ds4_one_gpu_switch_note` | `models.family(cfg) != "deepseek" or cfg.get("backend") != "hip" or len(gpu_list(cfg)) > 1 [family]` | ds4 | mixed-vendors |
 | `serve/server.py` | `maya_parts.make_vision` | `models.family(cfg) == "ik2" [family]` | ik2 | local-server-features |
@@ -2722,7 +2724,7 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 
 What `src/qwen4moe` has now, found with the same patterns (a `done` row's names are looked up the same way).
 
-- Flags (82): `--ablate`, `--ablate-default`, `--ablate-layer`, `--ablate-scale`, `--backend`, `--backends`, `--bench-lane`, `--cal-file`, `--check-file`, `--chunks`, `--control-vector`, `--control-vector-layer-range`, `--control-vector-scaled`, `--cpu-threads`, `--ctx`, `--cvec-dir`, `--cvec-mode`, `--dflash`, `--draft-ids`, `--drafting`, `--dump-image`, `--dump-logits`, `--encode-image`, `--eos`, `--expert-cache`, `--gguf`, `--gpus`, `--greedy`, `--headers-only`, `--help`, `--ids`, `--ignore-cal`, `--image-max-tokens`, `--image-min-tokens`, `--info`, `--kld`, `--kld-save`, `--kld-topk`, `--kv`, `--kv-resident`, `--kv-streaming`, `--layer-split`, `--licence`, `--license`, `--lora`, `--lora-default`, `--manifest`, `--max-context`, `--min-p`, `--mmproj`, `--model`, `--mtp`, `--n-predict`, `--no-stop`, `--parallel`, `--parts`, `--parts-check`, `--ple`, `--ppl`, `--prefill`, `--prefill-chunk`, `--print-text`, `--profile`, `--prompt-cache`, `--prompt-ids`, `--recalibrate`, `--repeatable`, `--reserve-gb`, `--sampler-test`, `--seed`, `--serve`, `--shard`, `--size`, `--spec-min-p`, `--temperature`, `--template`, `--tokens`, `--top-k`, `--top-p`, `--version`, `--vision-gpu`, `--vram-reserve-mib`
+- Flags (83): `--ablate`, `--ablate-default`, `--ablate-layer`, `--ablate-scale`, `--backend`, `--backends`, `--bench-lane`, `--cal-file`, `--check-file`, `--chunks`, `--control-vector`, `--control-vector-layer-range`, `--control-vector-scaled`, `--cpu-threads`, `--ctx`, `--cvec-dir`, `--cvec-mode`, `--dflash`, `--draft-ids`, `--drafting`, `--dump-image`, `--dump-logits`, `--encode-image`, `--eos`, `--expert-cache`, `--gguf`, `--gpus`, `--greedy`, `--headers-only`, `--help`, `--ids`, `--ignore-cal`, `--image-max-tokens`, `--image-min-tokens`, `--info`, `--kld`, `--kld-save`, `--kld-topk`, `--kv`, `--kv-resident`, `--kv-streaming`, `--layer-split`, `--licence`, `--license`, `--lora`, `--lora-default`, `--manifest`, `--max-context`, `--min-p`, `--mmproj`, `--model`, `--mtp`, `--n-predict`, `--no-stop`, `--parallel`, `--parts`, `--parts-check`, `--ple`, `--ppl`, `--prefill`, `--prefill-chunk`, `--print-text`, `--profile`, `--prompt-cache`, `--prompt-ids`, `--recalibrate`, `--repeatable`, `--reserve-gb`, `--sampler-test`, `--seed`, `--serve`, `--shard`, `--size`, `--spec-min-p`, `--temperature`, `--template`, `--tokens`, `--top-k`, `--top-p`, `--version`, `--vision-gpu`, `--vision-gpu-strict`, `--vram-reserve-mib`
 - INFO / STAT keys (41): `ablate`, `ablate_default`, `arch`, `backend`, `context`, `cpu_threads`, `cvec`, `draft_ms`, `draft_rounds`, `engine`, `engine_kind`, `eos`, `expert_slots`, `experts`, `image_end`, `image_start`, `image_token`, `kv`, `kv_cap`, `logit_bias`, `logprobs`, `lookup`, `lora`, `lora_default`, `ms_tok`, `mtp`, `path`, `ram_slots`, `spec`, `spec_min_p`, `starts`, `think_soft`, `tok_s`, `verify_ms`, `vision`, `vision_max_pixels`, `vision_merge`, `vision_min_pixels`, `vision_on`, `vision_patch`, `watchdog_s`
 - GEN keys (38): `ablate`, `backend`, `cold`, `cvec`, `engine`, `host`, `logit_bias`, `logprobs`, `lookup_trust`, `lora`, `marks`, `min_p`, `model`, `penalty_freq`, `penalty_last_n`, `penalty_present`, `penalty_repeat`, `seed`, `shared`, `spec`, `spec_cum`, `spec_min_p`, `spec_mtp`, `spec_n_min`, `starts`, `stop_ids`, `suffix_draft`, `tail`, `temperature`, `think_budget`, `think_dig`, `think_end`, `think_end_also`, `think_soft`, `think_stop`, `think_weak`, `top_k`, `top_p`
 

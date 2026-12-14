@@ -480,6 +480,11 @@ int main() {
         std::string  err;
         q4::vision_gpu_report rep;
         CHECK(run_gpu(T, in, a, err, rep));
+        CHECK(q4::vision_gpu_reserve() != nullptr);
+        if (q4::vision_gpu_reserve() != nullptr) {
+            const uint64_t reserve = q4::vision_gpu_reserve()(model_of(T), 36);   // 144 patches = 36 merged rows
+            CHECK(reserve >= rep.vram && rep.vram > 0);
+        }
         std::printf("vision_gpu: hash %016llx (must be the same at every sub-group width)\n",
                     (unsigned long long) fnv1a(a));
     }

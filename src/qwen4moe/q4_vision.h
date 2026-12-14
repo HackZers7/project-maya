@@ -152,6 +152,9 @@ struct vision_options {
     int      gpu_device    = -1;            // the CUDA device; -1: the thread's current one (the text model's)
     uint64_t gpu_keep_free = 512ull << 20;  // VRAM an encode leaves free for other programs (the engine's reserve);
                                             // with less free than the tower needs above it, the CPU tower runs
+    // Strict mode (--vision-gpu-strict on, written by the server's load-options "vision-device": "gpu"): when the
+    // runner says no, throw q4::error instead of silently reading the picture on the CPU.
+    bool     gpu_strict    = false;
 };
 
 // One named activation, reported as mtmd's graph names it (cb(cur, name, il): "name-il" inside block il, "name"
@@ -224,6 +227,10 @@ public:
     // The most rows one encode takes: 4 times the pixel budget's maximum, at least 16384 (a picture or frame pair
     // beyond it is refused rather than allocated).
     int64_t max_rows() const;
+
+    // Worst-case GPU arena bytes an encode of up to max_rows merged tokens can take (0 when no GPU runner is
+    // registered); --vision-gpu-strict reserves this much on top of the backend's --reserve-gb.
+    uint64_t gpu_reserve_bytes(int64_t max_rows) const;
 
     // Encodes one still picture whose sides are multiples of factor() (from MMI1, or from prepare()) placed at text
     // position p0. Throws q4::error for a picture of the wrong size or with too few bytes.

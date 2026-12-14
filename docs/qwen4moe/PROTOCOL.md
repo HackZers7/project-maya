@@ -355,7 +355,8 @@ qwen4moe reads MMI1 with its own Qwen3-VL tower (`INFO vision=qwen4moe`, the geo
 qwen4moe_vision.py, the server branch beside server.py:8726-8736): started with `--mmproj`, one picture per record,
 its `start` the index of its first image token in the ids (the template's `<|vision_start|>` and `<|vision_end|>`
 stay text; the one `<|image_pad|>` it writes becomes `(height / 32) x (width / 32)` of them, in the file's order). The
-tower runs on the preferred device (CPU fallback) and its rows go at the positions mtmd gives a chat with pictures
+tower runs on the preferred device (CPU fallback; with `--vision-gpu-strict on`, an encode the GPU cannot run is
+answered with an ERR naming the reason instead of running on the CPU) and its rows go at the positions mtmd gives a chat with pictures
 (the text after a picture continues at `p0 + max(nx, ny)`); the rows are kept by the picture's pixels and its
 position, so a kept conversation runs the tower for nothing. A start without `--mmproj` answers GENI with an ERR
 naming the flag (4.9, 7.3), and so does a prompt that ends at its picture with several conversations (`multi=`, 3.4:

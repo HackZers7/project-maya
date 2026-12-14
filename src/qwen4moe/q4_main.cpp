@@ -314,6 +314,7 @@ struct args {
     int32_t     image_max_tokens = 0;  // > 0: its upper end (default 8192)
     bool        vision_gpu       = false;  // --vision-gpu on|off (else MAYA_Q4_VISION_GPU, default off): the tower's
     bool        vision_gpu_given = false;  // blocks on the GPU when the build has a runner; given: the flag set it
+    bool        vision_gpu_strict = false;  // --vision-gpu-strict on|off: reserve VRAM for the tower, no CPU fallback
 };
 
 // the Attribution Notice of the engine's licence (the Project Maya Attribution License 1.0; LICENSES.md quotes it):
@@ -426,6 +427,10 @@ const char * const USAGE =
     "                           the same operations with the engine's GEMMs, VRAM taken only while a picture is read;\n"
     "                           the CPU tower runs when the GPU cannot (a weight type it lacks, or less free VRAM than\n"
     "                           it needs on top of the reserve the engine leaves for other programs, --reserve-gb)\n"
+    "  --vision-gpu-strict on|off\n"
+    "                           with --serve --vision-gpu on (the server's load-options \"vision-device\": \"gpu\"):\n"
+    "                           reserve the tower's worst-case VRAM beside the model and its context, and fail\n"
+    "                           with an error rather than falling back to the CPU tower (default off)\n"
     "  --backends               the compute backends this build carries: cpu, then the GPU one it was built with\n"
     "                           (cuda or hip; nothing there when it was built without one), and exit\n"
     "  --version, --help        the version and the engine's Attribution Notice, or this text, then exit\n"
@@ -676,6 +681,11 @@ std::string parse_args(int argc, char ** argv, args & a) {
             }
             a.vision_gpu       = v == "on";
             a.vision_gpu_given = true;
+        } else if (f == "--vision-gpu-strict") {
+            if (!value(v) || (v != "on" && v != "off")) {
+                return "--vision-gpu-strict needs on or off";
+            }
+            a.vision_gpu_strict = v == "on";
         } else if (f == "--mmproj") {
             if (!value(a.mmproj) || a.mmproj.empty()) {
                 return "--mmproj needs a file (the model's vision projector)";
@@ -1275,6 +1285,12 @@ int run(int argc, char ** argv) {
 #else
     const std::string gpu_name;
 #endif
+    // --vision-gpu-strict (load-options "vision-device": "gpu"): the tower's worst-case arena is reserved on top of
+    // --reserve-gb before the text model's weights and KV cache are placed, and a picture the GPU cannot read is an
+    // error rather than a silent CPU fallback.  The projector is read once here and reused at --serve setup below.
+    std::unique_ptr<q4::mmproj> strict_mp;
+    uint64_t                    strict_vision_reserve = 0;
+
     // the GPU backend of this build (q4_dev.h), or the CPU reference
     const auto make_backend = [&](const q4::model & mm, int th, int64_t n_ctx, bool mtp, bool with_win = true) {
 #if defined(Q4_WITH_CUDA) || defined(Q4_WITH_HIP) || defined(Q4_WITH_SYCL)
@@ -1292,6 +1308,7 @@ int run(int argc, char ** argv) {
             if (a.vram_gb > 0.0) {   // (--reserve-gb: the memory the plan must leave free on the card)
                 g.vram_reserve = (uint64_t) (a.vram_gb * (double) (1u << 30));
             }
+            g.vram_reserve += strict_vision_reserve;
             if (!a.gpus_wanted.empty()) {
                 g.devices = a.gpus_wanted;
             } else if (!a.layer_split_given) {
@@ -1373,6 +1390,33 @@ int run(int argc, char ** argv) {
         return fail(e.what(), 1);
     }
     const q4::hparams & hp = m->hp();
+    if (a.vision_gpu_strict) {
+        if (!a.serve) {
+            return fail("--vision-gpu-strict on applies to --serve", 2);
+        }
+        if (a.mmproj.empty()) {
+            return fail("--vision-gpu-strict on needs --mmproj (the model's vision projector)", 2);
+        }
+        if (!a.vision_gpu || a.backend != "cuda" || a.repeatable || q4::vision_gpu() == nullptr) {
+            return fail("--vision-gpu-strict on needs --vision-gpu on and the CUDA backend with the GPU vision "
+                        "tower (not --repeatable or an explicit non-CUDA backend)", 2);
+        }
+        try {
+            q4::mmproj_options mo;
+            mo.n_embd_text      = (int32_t) hp.n_embd;
+            mo.image_min_tokens = a.image_min_tokens;
+            mo.image_max_tokens = a.image_max_tokens;
+            strict_mp = q4::mmproj::load(a.mmproj, mo);
+            q4::vision_options vo;
+            vo.n_threads = threads;
+            q4::vision_tower probe(*strict_mp, vo);
+            strict_vision_reserve = probe.gpu_reserve_bytes(probe.max_rows());
+        } catch (const std::exception & e) {
+            return fail(std::string("--vision-gpu-strict on: ") + e.what(), 2);
+        }
+        say(strf("maya-qwen4moe: vision-gpu-strict: reserving %llu MiB of VRAM for the GPU tower on top of the "
+                 "backend's reserve", (unsigned long long) (strict_vision_reserve >> 20)));
+    }
     // NUMA (q4_numa.h, MAYA_Q4_NUMA): one log line, and with =interleave the weight pages spread over the nodes before
     // the CPU lane reads them
     {
@@ -1930,8 +1974,13 @@ int run(int argc, char ** argv) {
     // says vision=none and a GENI is refused with the reason.
     if (!a.mmproj.empty()) {
         if (!bi.embd_input) {
+            if (a.vision_gpu_strict) {
+                return fail("--vision-gpu-strict on: this backend reads tokens only, not picture embeddings", 2);
+            }
             so.vision_off = strf("this backend (%s) reads tokens only, and a picture is read as embedding rows; the "
                                  "CPU backend reads them", bi.name.c_str());
+        } else if (strict_mp) {
+            so.vision_proj = std::move(strict_mp);
         } else {
             try {
                 q4::mmproj_options mo;
@@ -1955,6 +2004,7 @@ int run(int argc, char ** argv) {
             // the tower never takes the room the backend leaves free for the desktop and other programs: --reserve-gb,
             // or the backend's default reserve (q4_dev.h gpu_backend_options::vram_reserve, 512 MiB)
             so.vision_keep_free  = a.vram_gb > 0.0 ? (uint64_t) (a.vram_gb * (double) (1u << 30)) : (512ull << 20);
+            so.vision_gpu_strict = a.vision_gpu_strict && so.vision_gpu;
             const auto id_of = [&](const char * text) -> int32_t {
                 for (size_t i = 0; i < vf.tokens.size(); ++i) {
                     if (vf.tokens[i] == text) {
@@ -1978,8 +2028,10 @@ int run(int argc, char ** argv) {
                                   (so.vision_patch * so.vision_merge)),
                      (long long) (so.vision_max_pixels / (so.vision_patch * so.vision_merge) /
                                   (so.vision_patch * so.vision_merge)),
-                     so.vision_gpu ? "GPU (the CPU if the GPU cannot)" : "CPU", so.image_start, so.image_token,
-                     so.image_end));
+                     so.vision_gpu ? (so.vision_gpu_strict ? "GPU (strict: an error if the GPU cannot)"
+                                                           : "GPU (the CPU if the GPU cannot)")
+                                   : "CPU",
+                     so.image_start, so.image_token, so.image_end));
         } else {
             say(strf("maya-qwen4moe: --mmproj %s: %s: pictures are off, text only", a.mmproj.c_str(),
                      so.vision_off.c_str()));

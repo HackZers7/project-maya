@@ -2421,6 +2421,67 @@ void part_gpu() {
 #endif
 }
 
+// --- strict GPU mode (load-options "vision-device": "gpu"): no silent CPU fallback, worst-case VRAM estimate ---
+void part_gpu_strict() {
+    const tiny_mmproj M   = make_tiny(tiny_spec{});
+    const auto        mp  = q4::mmproj::load(save_tiny(M));
+    const auto        pic = make_rgb(16, 12, 23);
+
+    // no GPU runner registered: the default tower falls back to the CPU; strict mode throws
+    {
+        q4::vision_options o = vopts(2, true);
+        o.gpu                = true;
+        q4::vision_tower tw(*mp, o);
+        const q4::vision_output out = tw.encode(pic, 0);
+        CHECK(out.on == "cpu" && out.gpu_error.find("no GPU vision tower") != std::string::npos);
+        CHECK(tw.gpu_reserve_bytes(64) == 0);
+    }
+    {
+        struct unregister {
+            ~unregister() { q4::set_vision_gpu(nullptr); q4::set_vision_gpu_reserve(nullptr); }
+        } restore;
+        q4::set_vision_gpu([](const q4::vision_gpu_model &, const q4::vision_gpu_job &, int, std::string & err,
+                              q4::vision_gpu_report &) -> bool {
+            err = "mock GPU refusal";
+            return false;
+        });
+        q4::set_vision_gpu_reserve([](const q4::vision_gpu_model &, int64_t max_rows) -> uint64_t {
+            return (uint64_t) max_rows * 4096ull;
+        });
+
+        q4::vision_options o = vopts(2, true);
+        o.gpu                = true;
+        q4::vision_tower tw(*mp, o);
+        CHECK(tw.gpu_reserve_bytes(64) == 64ull * 4096ull);
+        const q4::vision_output soft = tw.encode(pic, 0);
+        CHECK(soft.on == "cpu" && soft.gpu_error == "mock GPU refusal");
+
+        o.gpu_strict = true;
+        q4::vision_tower strict(*mp, o);
+        bool threw = false;
+        try {
+            (void) strict.encode(pic, 0);
+        } catch (const std::exception & e) {
+            threw = std::string(e.what()).find("mock GPU refusal") != std::string::npos;
+        }
+        CHECK(threw);
+    }
+    {
+        q4::vision_options o = vopts(2, true);
+        o.gpu                = true;
+        o.gpu_strict         = true;
+        q4::vision_tower strict(*mp, o);
+        bool threw = false;
+        try {
+            (void) strict.encode(pic, 0);
+        } catch (const std::exception & e) {
+            threw = std::string(e.what()).find("no GPU vision tower") != std::string::npos;
+        }
+        CHECK(threw);
+    }
+    std::printf("gpu_strict: strict mode refused the CPU fallback; worst-case reserve estimated\n");
+}
+
 void guarded(const char * part, const std::function<void()> & fn) {
     try {
         fn();
@@ -2443,6 +2504,7 @@ int main() {
     guarded("mmproj", part_mmproj);
     guarded("tower", part_tower);
     guarded("gpu", part_gpu);
+    guarded("gpu_strict", part_gpu_strict);
     guarded("ref", part_ref);
     guarded("oracle", part_oracle);
     std::error_code ec;

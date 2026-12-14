@@ -52,7 +52,7 @@ class Endpoints(Served):
             self.spawned.append((cfg, dict(parts.engine_env)))
             if self.spawn_failure is not None:
                 raise self.spawn_failure
-            return SpawnEngine(self.svc.tok, "\n\nreloaded", env=parts.engine_env)
+            return SpawnEngine(self.svc.tok, "\n\nreloaded", env=parts.engine_env, args=cfg.get("args"))
 
         for attr, fn in (("maya_parts", parts), ("maya_engine", engine)):
             patcher = mock.patch.object(SV, attr, side_effect=fn)
@@ -251,6 +251,41 @@ class ChatCompletions(Endpoints):
         self.assertEqual(s, 400, b)
         self.assertIn("vision", json.dumps(b))
         self.assertIs(self.svc.engine, old)
+        self.assertEqual(self.spawned, [])
+
+
+class Qwen4VisionAndContext(Endpoints):
+    MESSAGES = [{"role": "user", "content": "hi"}]
+
+    def setUp(self):
+        super().setUp()
+        self.qcfg = qwen4_cfg(self.d / "configs", models_dir=self.d / "models")
+        data = json.loads(self.qcfg.read_text())
+        data["backend"] = "cuda"
+        data["args"] += ["--mmproj", "/v/mmproj.gguf", "--ctx", "131072"]
+        self.qcfg.write_text(json.dumps(data, indent=1))
+        self.svc.config_path = str(self.qcfg)
+        self.engine.max_context = 131072
+        self.engine.info = {"vision": "mmproj", "vision_on": "cpu"}
+
+    def test_chat_completions_applies_gpu_device_and_ctx_size(self):
+        s, b = self.req("POST", "/v1/chat/completions",
+                        {"messages": self.MESSAGES,
+                         "load-options": {"vision-device": "gpu", "ctx-size": 8192}})
+        self.assertEqual(s, 200, b)
+        args = self.spawned[-1][0]["args"]
+        self.assertIn("--vision-gpu-strict", args)
+        self.assertEqual(args[args.index("--vision-gpu-strict") + 1], "on")
+        self.assertEqual(args[args.index("--max-context") + 1], "8192")
+        self.assertEqual(self.svc._load_options, {"vision-device": "gpu", "ctx-size": 8192})
+
+    def test_bad_device_and_ctx_size_are_400_over_http(self):
+        for bad in ({"vision-device": "auto"}, {"ctx-size": True}, {"ctx-size": 0}, {"ctx-size": 512}):
+            with self.subTest(bad=bad):
+                s, b = self.req("POST", "/v1/chat/completions",
+                                {"messages": self.MESSAGES, "load-options": bad})
+                self.assertEqual(s, 400, b)
+                self.assertIn("load-options", json.dumps(b))
         self.assertEqual(self.spawned, [])
 
 

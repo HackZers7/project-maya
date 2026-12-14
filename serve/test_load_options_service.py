@@ -33,9 +33,9 @@ class SpawnEngine(MockEngine):
     """The mock engine that remembers the environment it was spawned with (StrataEngine's spawn tuple): what a
     load-options reload has to show for HY4_PP, and - restarted - what a rollback goes back to."""
 
-    def __init__(self, tokenizer, script, env=None):
+    def __init__(self, tokenizer, script, env=None, args=None):
         super().__init__(tokenizer, script, max_context=32768)
-        self.spawn = ("maya", ["--serve"], None, None, dict(env or {}))   # (exe, args, cwd, log, env) as StrataEngine
+        self.spawn = ("maya", ["--serve", *(args or [])], None, None, dict(env or {}))   # as StrataEngine's spawn
         self.restarts = 0
         self.commands = []
         self.command_error = None
@@ -100,7 +100,7 @@ class Harness(unittest.TestCase):
                 gate.wait(timeout=10)
             if self.spawn_error is not None:
                 raise self.spawn_error
-            return SpawnEngine(self.svc.tok, "\n\nreloaded", env=parts.engine_env)
+            return SpawnEngine(self.svc.tok, "\n\nreloaded", env=parts.engine_env, args=cfg.get("args"))
 
         for attr, fn in (("maya_parts", parts), ("maya_engine", engine)):
             patcher = mock.patch.object(SV, attr, side_effect=fn)
@@ -444,11 +444,108 @@ class LoraHotSwap(Harness):
         self.assertEqual(args[args.index("--lora") + 1], str(self.a))
 
 
+class VisionAndContext(Harness):
+    def setUp(self):
+        super().setUp()
+        self.qcfg = qwen4_cfg(self.d / "configs")
+        data = json.loads(self.qcfg.read_text())
+        data["backend"] = "cuda"
+        data["args"] += ["--mmproj", "/v/mmproj.gguf", "--ctx", "131072"]
+        self.qcfg.write_text(json.dumps(data, indent=1))
+        self.svc.config_path = str(self.qcfg)
+        self.svc.engine.max_context = 131072
+        self.svc.engine.info = {"vision": "mmproj", "vision_on": "cpu"}
+
+    def test_gpu_and_ctx_size_respawn_with_strict_flags_without_touching_disk(self):
+        before = self.qcfg.read_text()
+        desired = self.svc.load_options_apply({"vision-device": "gpu", "ctx-size": 32768})
+        self.assertEqual(desired, {"vision-device": "gpu", "ctx-size": 32768})
+        self.assertEqual(len(self.spawned), 1)
+        args = self.spawned[0][0]["args"]
+        self.assertEqual(M.flag(args, "--vision-gpu"), "on")
+        self.assertEqual(M.flag(args, "--vision-gpu-strict"), "on")
+        self.assertEqual(M.flag(args, "--max-context"), "32768")
+        self.assertNotIn("--ctx", args)
+        self.assertEqual(self.spawned[0][1].get("MAYA_Q4_VISION_GPU"), "on")
+        self.assertEqual(self.qcfg.read_text(), before)            # in-memory only
+
+        # once loaded, the same request is a no-op
+        self.svc.load_options_apply({"vision-device": "gpu", "ctx-size": 32768})
+        self.assertEqual(len(self.spawned), 1)
+
+        # switching back to cpu and a smaller context respawns without strict reservation
+        self.svc.load_options_apply({"vision-device": "cpu", "ctx-size": 8192})
+        self.assertEqual(len(self.spawned), 2)
+        args = self.spawned[1][0]["args"]
+        self.assertEqual(M.flag(args, "--vision-gpu"), "off")
+        self.assertNotEqual(M.flag(args, "--vision-gpu-strict"), "on")
+        self.assertEqual(M.flag(args, "--max-context"), "8192")
+
+    def test_vision_false_keeps_the_remembered_device_without_reserving_vram(self):
+        self.svc.load_options_apply({"vision": False, "vision-device": "gpu", "ctx-size": 16384})
+        args = self.spawned[-1][0]["args"]
+        self.assertEqual(M.flag(args, "--max-context"), "16384")
+        self.assertNotEqual(M.flag(args, "--vision-gpu-strict"), "on")
+        self.assertEqual(self.svc._load_options["vision-device"], "gpu")
+
+    def test_ctx_size_bounds_are_checked_before_teardown(self):
+        old = self.svc.engine
+        for bad in (1024, 1):
+            with self.subTest(bad=bad), self.assertRaises(ValueError) as cm:
+                self.svc.load_options_apply({"ctx-size": bad})
+            self.assertIn("ctx-size", str(cm.exception))
+        self.assertIs(self.svc.engine, old)
+        self.assertEqual((self.spawned, self.svc._load_options_map), ([], {}))
+
+    def test_gpu_device_requires_cuda_backend_and_mmproj(self):
+        # non-Qwen4 model
+        self.svc.config_path = str(self.cfg)
+        with self.assertRaises(ValueError):
+            self.svc.load_options_apply({"vision-device": "gpu"})
+        # CPU-only Qwen4 build/config
+        cpu_q = qwen4_cfg(self.d / "cpu", name="maya-qwen4-cpu.json")
+        self.svc.config_path = str(cpu_q)
+        with self.assertRaises(ValueError):
+            self.svc.load_options_apply({"vision-device": "gpu"})
+        # CUDA Qwen4 without --mmproj
+        data = json.loads(cpu_q.read_text())
+        data["backend"] = "cuda"
+        cpu_q.write_text(json.dumps(data))
+        with self.assertRaises(ValueError):
+            self.svc.load_options_apply({"vision-device": "gpu"})
+        # CUDA Qwen4 with --repeatable (the engine keeps the CPU tower under --repeatable)
+        data["args"] += ["--mmproj", "/v/mmproj.gguf", "--repeatable"]
+        cpu_q.write_text(json.dumps(data))
+        with self.assertRaises(ValueError) as cm:
+            self.svc.load_options_apply({"vision-device": "gpu"})
+        self.assertIn("repeatable", str(cm.exception))
+        self.assertEqual((self.spawned, self.svc._load_options_map), ([], {}))
+
+    def test_non_qwen4_model_refuses_ctx_size(self):
+        self.svc.config_path = str(self.cfg)
+        with self.assertRaises(ValueError) as cm:
+            self.svc.load_options_apply({"ctx-size": 8192})
+        self.assertIn("ctx-size", str(cm.exception))
+        self.assertEqual((self.spawned, self.svc._load_options_map), ([], {}))
+
+    def test_a_failed_strict_reload_rolls_back_to_the_previous_engine_and_options(self):
+        running = self.svc.engine
+        self.spawn_error = RuntimeError("too little free VRAM")
+        with self.assertRaises(SV.JobError) as cm:
+            self.svc.load_options_apply({"vision-device": "gpu", "ctx-size": 65536})
+        self.assertEqual(cm.exception.status, 503)
+        self.assertIs(self.svc.engine, running)
+        self.assertEqual(running.restarts, 1)
+        self.assertEqual(self.svc._load_options, {})
+
+
 class Loaded(Harness):
     def test_the_loaded_state_reads_the_engine_spawn_and_the_tower(self):
         """The compare's "loaded" side: vision from the Service's encoder or the engine's own tower (INFO vision=off
         is none), HY4_PP from the environment the engine was spawned with."""
-        self.assertEqual(self.svc.load_options_loaded(), {"vision": False, "HY4_PP": None, "lora": None})
+        self.assertEqual(self.svc.load_options_loaded(),
+                         {"vision": False, "HY4_PP": None, "lora": None,
+                          "vision-device": "cpu", "vision-device-strict": False, "ctx-size": 32768})
         self.svc.engine.spawn = ("maya", ["--serve"], None, None, {"HY4_PP": "1"})
         self.assertEqual(self.svc.load_options_loaded()["HY4_PP"], "1")
         self.svc.engine.info = {"vision": "hy4"}

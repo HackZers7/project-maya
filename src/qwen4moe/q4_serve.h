@@ -158,6 +158,7 @@ struct serve_options {
     int                       vision_device = 0;  // first selected CUDA device
     bool                      vision_gpu     = false;  // the GPU runner for the tower (q4_vision_gpu.h), CPU fallback
     uint64_t                  vision_keep_free = 512ull << 20;  // VRAM its encodes leave free (the backend's reserve)
+    bool                      vision_gpu_strict = false;  // refuse the CPU fallback when the GPU runner says no
 };
 
 // --- what q4_main decides at the start (here, where test_serve reaches it) -----------------------------------------
