@@ -25,7 +25,7 @@ them.
 
 Engine option: `--reserve-gb G` (default 0: 512 MiB) also sizes the picture buffers. G GiB stay free, at least 64 MiB; the attention tile budget halves from 128 MiB down to 4 MiB as needed, and if the buffers still do not fit, the CPU reads the picture.
 
-Engine option: `--vision-gpu-strict on|off` (default `off`; `--serve` only, written by the server's `load-options` `"vision-device": "gpu"`). Requires `--vision-gpu on`, a non-repeatable CUDA backend and a valid `--mmproj`. At start the tower's worst-case arena (sized by `--image-max-tokens` and the largest score tile) is added to the backend's VRAM reserve so the model and KV cache leave room for it; if the GPU runner is missing or an encode cannot run on the GPU, the encode fails with an error instead of falling back to the CPU.
+Engine option: `--vision-gpu-strict on|off` (default `off`; `--serve` only, written by the server's `load-options` `"vision-device": "gpu"`). Requires `--vision-gpu on`, a non-repeatable CUDA backend and a valid `--mmproj`. The tower's weights and its worst-case workspace (sized by `--image-max-tokens` and the largest score tile) are uploaded once on the first picture and stay resident in VRAM on the first GPU until the engine exits, freeing only the per-picture input copies; both are reserved on top of `--reserve-gb` on that card before the model and KV cache are placed. If the GPU runner is missing or an encode cannot run on the GPU, the encode fails with an error instead of falling back to the CPU.
 
 ## Memory: where the experts and the cache go
 

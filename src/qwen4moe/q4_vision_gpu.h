@@ -64,12 +64,15 @@ struct vision_gpu_job {
     const float * rope  = nullptr;  // N rows of d_head: (cos, sin) pairs, as vision_rope_cache writes them
     float *       out   = nullptr;  // R rows of mm2.n_out
     uint64_t      keep_free = 512ull << 20;  // VRAM the encode must leave free (the engine's reserve, --reserve-gb)
+    int64_t       max_rows = 0;     // with persistent: the tower's row cap the resident workspace is sized for
+    bool          persistent = false;  // keep the weights and worst-case workspace resident on the device (strict mode)
 };
 
 struct vision_gpu_report {
     std::string device;    // e.g. "NVIDIA GeForce RTX 3090"
     std::string gemm;      // the matmul path: "fp22" (the tensor-core GEMM) or "canonical" (q4g_gemm)
-    uint64_t    vram = 0;  // the device bytes it took (freed again before it returned)
+    uint64_t    vram = 0;  // the device bytes it took (with resident: reused rather than freed before returning)
+    bool        resident = false;  // the persistent weights and arena were reused from an earlier call
 };
 
 // true: job.out holds the rows. false: err says why, nothing was written, and the CPU tower should run instead.
@@ -90,5 +93,7 @@ vision_gpu_reserve_fn vision_gpu_reserve();
 // gpu/q4g_vision.cu: sets the runner (defined in the GPU builds and the emulation only; q4_main.cpp calls it in the CUDA
 // build, the HIP build compiles the runner but leaves it unregistered until it is measured on AMD hardware)
 void register_vision_gpu();
+// Frees any resident strict-mode weights and arenas. Called from a guard in main() before driver/static teardown.
+void release_vision_gpu();
 
 }  // namespace q4

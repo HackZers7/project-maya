@@ -164,8 +164,9 @@ See [picture switches](qwen4moe/SWITCHES.md#pictures) and `q4_test_vision` for t
 
 Per request, `load-options` (`POST /models/load`, `/v1/chat/completions`, `/v1/responses`) accepts
 `"vision-device": "cpu" | "gpu"` and `"ctx-size": <tokens>` alongside `"vision"`. Asking for `"gpu"` through
-`load-options` spawns the engine with `--vision-gpu-strict on`: the GPU tower's worst-case VRAM is reserved before the
-model and KV cache are placed, and a picture the GPU cannot read is an error rather than a silent CPU fallback.
+`load-options` spawns the engine with `--vision-gpu-strict on`: the GPU tower's weights and worst-case workspace stay
+resident in VRAM on the first card (reserved before the model and KV cache are placed), and a picture the GPU cannot
+read is an error rather than a silent CPU fallback.
 Both settings are sticky in memory until the server restarts and never rewrite the model's JSON config
 ([load-options](SETTINGS.md#model-load-options-per-request-load-options)).
 

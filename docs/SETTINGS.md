@@ -1911,8 +1911,9 @@ it, so it has no effect. `vision-device` and `ctx-size` are Qwen4-only for now: 
 through `load-options` spawns `maya-qwen4moe` with `--vision-gpu on --vision-gpu-strict on`:
 
 - Before reloading, the server refuses (400) a non-CUDA config or one without an `--mmproj` projector.
-- The engine reserves the tower's worst-case VRAM (weights and activation arena sized by `--image-max-tokens`) on top
-  of `--reserve-gb` before placing the model's weights and KV cache.
+- The engine reserves the tower's VRAM (resident weights plus the worst-case activation arena sized by
+  `--image-max-tokens`) on the first GPU, on top of `--reserve-gb`, before placing the model's weights and KV cache.
+  The weights and workspace are uploaded once and stay in VRAM across pictures until the engine exits.
 - If the GPU runner is unavailable or the model, the requested `ctx-size` and the vision reserve do not fit, the
   reload fails (503) and rolls back to the previous engine and options.
 - A picture the GPU cannot read fails with an error instead of silently falling back to the CPU tower.

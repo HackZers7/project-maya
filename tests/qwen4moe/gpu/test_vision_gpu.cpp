@@ -436,6 +436,9 @@ uint64_t fnv1a(const vecf & v) {
 
 int main() {
     q4::register_vision_gpu();
+    struct cleanup {
+        ~cleanup() { q4::release_vision_gpu(); }
+    } release_resident;
     CHECK(q4::vision_gpu() != nullptr);
     if (q4::vision_gpu() == nullptr) {
         return 1;
@@ -487,6 +490,32 @@ int main() {
         }
         std::printf("vision_gpu: hash %016llx (must be the same at every sub-group width)\n",
                     (unsigned long long) fnv1a(a));
+    }
+    // persistent mode (load-options "vision-device": "gpu"): weights and worst-case arena stay on the device
+    {
+        const tower  T   = make_tower(19, q4::T_F16, true, true);
+        const inputs big = make_inputs(31, T, 144, true);
+        const inputs sm  = make_inputs(32, T, 16, false);
+        const vecf   rf_big = ref_tower(T, big), rf_sm = ref_tower(T, sm);
+        const q4::vision_gpu_model m = model_of(T);
+        std::string err;
+        vecf a(36 * T.O), b(36 * T.O), c(4 * T.O);
+        q4::vision_gpu_job job{};
+        job.N = 144; job.R = 36; job.max_rows = 36; job.persistent = true;
+        job.cols0 = big.cols0.data(); job.cols1 = big.cols1.data(); job.pe = big.pe.data(); job.rope = big.rope.data();
+        job.out = a.data();
+        q4::vision_gpu_report r1, r2, r3;
+        CHECK(q4::vision_gpu()(m, job, -1, err, r1));
+        CHECK(!r1.resident);
+        job.out = b.data();
+        CHECK(q4::vision_gpu()(m, job, -1, err, r2));
+        CHECK(r2.resident && a == b && rel_err(rf_big, b) < 2e-3);
+        job.N = 16; job.R = 4;
+        job.cols0 = sm.cols0.data(); job.cols1 = sm.cols1.data(); job.pe = sm.pe.data(); job.rope = sm.rope.data();
+        job.out = c.data();
+        CHECK(q4::vision_gpu()(m, job, -1, err, r3));
+        CHECK(r3.resident && rel_err(rf_sm, c) < 2e-3);
+        CHECK(q4::vision_gpu_reserve()(m, 36) >= r1.vram);
     }
     // refusals: a reserve larger than the device, and a weight type the runner does not read
     {

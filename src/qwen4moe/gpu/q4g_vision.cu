@@ -33,11 +33,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 
 namespace {
+
+struct vg_resident;
 
 constexpr int VNT = 256;  // the row kernels' work-group
 
@@ -135,14 +138,24 @@ struct vg_runtime {
     std::string  name;
     q4g_stream_t stream = nullptr;
     bool         fp22   = false;
+    // strict mode (load-options "vision-device": "gpu"): weights, vectors and the worst-case arena kept on the card
+    std::unique_ptr<vg_resident> resident;
 };
 
 // streams belong to the device on which they were made
-vg_runtime & runtime(int device) {
-    static std::mutex                mu;
+std::mutex & runtime_mu() {
+    static std::mutex mu;
+    return mu;
+}
+
+std::map<int, vg_runtime> & runtime_devices() {
     static std::map<int, vg_runtime> devices;
-    std::lock_guard<std::mutex>      lock(mu);
-    return devices[device];
+    return devices;
+}
+
+vg_runtime & runtime(int device) {
+    std::lock_guard<std::mutex> lock(runtime_mu());
+    return runtime_devices()[device];
 }
 
 bool runtime_ready(vg_runtime & rt, int device, std::string & err) {
@@ -172,17 +185,18 @@ bool runtime_ready(vg_runtime & rt, int device, std::string & err) {
 // --- the arena: one device allocation, carved into 256-byte aligned buffers, freed when the encode ends ----------------
 
 struct vg_arena {
-    uint8_t *    base = nullptr;
-    size_t       size = 0;
-    size_t       used = 0;
-    q4g_stream_t st   = nullptr;
+    uint8_t *    base  = nullptr;
+    size_t       size  = 0;
+    size_t       used  = 0;
+    q4g_stream_t st    = nullptr;
+    bool         owned = true;   // false when carving out of the persistent resident arena
 
     vg_arena() = default;
     vg_arena(const vg_arena &) = delete;
     vg_arena & operator=(const vg_arena &) = delete;
 
     ~vg_arena() {
-        if (base != nullptr) {
+        if (base != nullptr && owned) {
             if (st != nullptr) {
                 (void) Q4G(StreamSynchronize)(st);  // nothing queued may still read or write it (an error path)
             }
@@ -264,6 +278,130 @@ vg_plan plan_for(const q4::vision_gpu_model & m, int64_t N, int64_t R, int64_t s
     return p;
 }
 
+size_t mat_bytes(const q4::vision_gpu_mat & w) {
+    return (size_t) w.n_in * (size_t) w.n_out * elem_size(w.type);
+}
+
+// every weight and small vector the tower reads, each 256-byte aligned on the device (the same layout build_resident writes)
+size_t resident_weight_bytes(const q4::vision_gpu_model & m) {
+    const size_t vec_f = vg_arena::align((size_t) m.E * sizeof(float));
+    size_t t = vg_arena::align((size_t) m.E * (size_t) m.K * sizeof(float) * 2);   // patch_w0 and patch_w1
+    for (const q4::vision_gpu_layer & L : m.layers) {
+        t += mat_bytes(L.qkv) + mat_bytes(L.o) + mat_bytes(L.up) + mat_bytes(L.down);
+        t += 6 * vec_f + vg_arena::align((size_t) 3 * m.E * sizeof(float)) +
+             vg_arena::align((size_t) m.F * sizeof(float));                        // the block's LayerNorms and biases
+    }
+    t += mat_bytes(m.mm0) + mat_bytes(m.mm2);
+    t += 6 * vec_f + vg_arena::align((size_t) m.mm0.n_out * sizeof(float)) +
+         vg_arena::align((size_t) m.mm2.n_out * sizeof(float));
+    t += vg_arena::align(65536 * sizeof(uint16_t));                              // the GELU table
+    return t;
+}
+
+struct vg_resident {
+    q4::vision_gpu_model model;         // the host descriptor with every pointer moved to the device
+    uint8_t *            arena = nullptr;
+    size_t               arena_bytes = 0;
+    int64_t              max_rows = 0;
+    uint8_t *            wbase = nullptr;
+    q4g_stream_t         st = nullptr;
+
+    ~vg_resident() {
+        if (st != nullptr) {
+            (void) Q4G(StreamSynchronize)(st);
+        }
+        if (arena != nullptr) {
+            (void) Q4G(Free)(arena);
+        }
+        if (wbase != nullptr) {
+            (void) Q4G(Free)(wbase);
+        }
+    }
+};
+
+// Upload the tower once for strict mode: all matrices, the per-block and global vectors, the GELU table and an
+// arena sized for max_rows merged tokens. Throws on any failure; nothing partial is kept in rt.resident.
+std::unique_ptr<vg_resident> build_resident(const q4::vision_gpu_model & m, int64_t max_rows, bool fp22,
+                                            q4g_stream_t st) {
+    auto res = std::make_unique<vg_resident>();
+    res->st       = st;
+    res->max_rows = max_rows;
+    res->arena_bytes = plan_for(m, 4 * max_rows, max_rows, (int64_t) 128 << 20, fp22).total;
+    ck(Q4G(Malloc)((void **) &res->arena, res->arena_bytes), "Malloc resident arena");
+    size_t wbytes = 0;
+    auto take_w = [&](size_t bytes) {
+        const size_t off = vg_arena::align(wbytes);
+        wbytes = off + bytes;
+        return off;
+    };
+    (void) take_w(0);
+    const size_t patch_b = (size_t) m.E * (size_t) m.K * sizeof(float);
+    const size_t patch_w_bytes = patch_b * 2;
+    ck(Q4G(Malloc)((void **) &res->wbase, resident_weight_bytes(m)), "Malloc resident weights");
+    auto up = [&](size_t off, const void * src, size_t bytes) {
+        ck(Q4G(MemcpyAsync)(res->wbase + off, src, bytes, Q4G(MemcpyHostToDevice), st), "Memcpy resident weights");
+    };
+    auto up_vec = [&](size_t off, const float * src, int64_t n) -> const float * {
+        if (src == nullptr) {
+            return nullptr;
+        }
+        up(off, src, (size_t) n * sizeof(float));
+        return reinterpret_cast<const float *>(res->wbase + off);
+    };
+    auto up_mat = [&](q4::vision_gpu_mat & dst, const q4::vision_gpu_mat & src) {
+        const size_t bytes = mat_bytes(src);
+        const size_t off   = take_w(bytes);
+        up(off, src.data, bytes);
+        dst      = src;
+        dst.data = res->wbase + off;
+    };
+
+    const size_t off0 = 0;
+    up(off0, m.patch_w0, patch_b);
+    up(off0 + patch_b, m.patch_w1, patch_b);
+    wbytes = vg_arena::align(patch_w_bytes);
+    res->model          = m;
+    res->model.patch_w0 = reinterpret_cast<const float *>(res->wbase + off0);
+    res->model.patch_w1 = reinterpret_cast<const float *>(res->wbase + off0 + patch_b);
+    res->model.layers.resize(m.layers.size());
+    for (size_t il = 0; il < m.layers.size(); ++il) {
+        const q4::vision_gpu_layer & L = m.layers[il];
+        q4::vision_gpu_layer &       G = res->model.layers[il];
+        G.ln1_w  = up_vec(take_w((size_t) m.E * sizeof(float)), L.ln1_w, m.E);
+        G.ln1_b  = up_vec(take_w((size_t) m.E * sizeof(float)), L.ln1_b, m.E);
+        G.o_b    = up_vec(take_w((size_t) m.E * sizeof(float)), L.o_b, m.E);
+        G.ln2_w  = up_vec(take_w((size_t) m.E * sizeof(float)), L.ln2_w, m.E);
+        G.ln2_b  = up_vec(take_w((size_t) m.E * sizeof(float)), L.ln2_b, m.E);
+        G.down_b = up_vec(take_w((size_t) m.E * sizeof(float)), L.down_b, m.E);
+        G.qkv_b  = up_vec(take_w((size_t) 3 * m.E * sizeof(float)), L.qkv_b, 3 * m.E);
+        G.up_b   = up_vec(take_w((size_t) m.F * sizeof(float)), L.up_b, m.F);
+        up_mat(G.qkv, L.qkv);
+        up_mat(G.o, L.o);
+        up_mat(G.up, L.up);
+        up_mat(G.down, L.down);
+    }
+    const size_t E = (size_t) m.E, Hm = (size_t) m.mm0.n_out, O = (size_t) m.mm2.n_out;
+    res->model.patch_b  = up_vec(take_w(E * sizeof(float)), m.patch_b, m.E);
+    res->model.pre_ln_w = up_vec(take_w(E * sizeof(float)), m.pre_ln_w, m.E);
+    res->model.pre_ln_b = up_vec(take_w(E * sizeof(float)), m.pre_ln_b, m.E);
+    res->model.post_ln_w = up_vec(take_w(E * sizeof(float)), m.post_ln_w, m.E);
+    res->model.post_ln_b = up_vec(take_w(E * sizeof(float)), m.post_ln_b, m.E);
+    res->model.mm0_b    = up_vec(take_w(Hm * sizeof(float)), m.mm0_b, m.mm0.n_out);
+    res->model.mm2_b    = up_vec(take_w(O * sizeof(float)), m.mm2_b, m.mm2.n_out);
+    up_mat(res->model.mm0, m.mm0);
+    up_mat(res->model.mm2, m.mm2);
+    if (m.gelu_table != nullptr) {
+        const size_t off = take_w(65536 * sizeof(uint16_t));
+        up(off, m.gelu_table, 65536 * sizeof(uint16_t));
+        res->model.gelu_table = reinterpret_cast<const uint16_t *>(res->wbase + off);
+    }
+    if (wbytes > resident_weight_bytes(m)) {
+        throw vg_error("resident weight sizing mismatch");
+    }
+    ck(Q4G(StreamSynchronize)(st), "StreamSynchronize resident upload");
+    return res;
+}
+
 bool vision_run(const q4::vision_gpu_model & m, const q4::vision_gpu_job & job, int device, std::string & err,
          q4::vision_gpu_report & rep) {
     std::unique_lock<std::mutex> lock;
@@ -322,23 +460,51 @@ bool vision_run(const q4::vision_gpu_model & m, const q4::vision_gpu_job & job, 
         const size_t keep = std::max<size_t>((size_t) job.keep_free, HEADROOM);
         vg_plan      p;
         bool         fits = false;
-        for (int64_t scores = (int64_t) 128 << 20; scores >= ((int64_t) 4 << 20); scores /= 2) {
-            p = plan_for(m, job.N, job.R, scores, fp22);
-            if (keep <= free_b && p.total <= free_b - keep) {
-                fits = true;
-                break;
+        if (job.persistent) {
+            const int64_t cap_rows = std::max<int64_t>(job.max_rows, job.R);
+            rep.resident = rt.resident != nullptr;
+            if (!rt.resident) {
+                const size_t need = plan_for(m, 4 * cap_rows, cap_rows, (int64_t) 128 << 20, fp22).total +
+                                    resident_weight_bytes(m);
+                if (keep > free_b || need > free_b - keep) {
+                    throw vg_error("too little free VRAM for the resident tower: it needs " +
+                                   std::to_string(need >> 20) + " MiB and " + std::to_string(keep >> 20) +
+                                   " MiB stay free for other programs (--reserve-gb), " +
+                                   std::to_string(free_b >> 20) + " MiB are free");
+                }
+                rt.resident = build_resident(m, cap_rows, fp22, rt.stream);
+            }
+            if (job.N > 4 * rt.resident->max_rows) {
+                throw vg_error("a picture larger than the resident vision workspace");
+            }
+            p = plan_for(m, job.N, job.R, (int64_t) 128 << 20, fp22);
+        } else {
+            for (int64_t scores = (int64_t) 128 << 20; scores >= ((int64_t) 4 << 20); scores /= 2) {
+                p = plan_for(m, job.N, job.R, scores, fp22);
+                if (keep <= free_b && p.total <= free_b - keep) {
+                    fits = true;
+                    break;
+                }
             }
         }
-        if (!fits) {
+        if (!job.persistent && !fits) {
             throw vg_error("too little free VRAM: the tower needs " + std::to_string(p.total >> 20) + " MiB and " +
                            std::to_string(keep >> 20) + " MiB stay free for other programs (--reserve-gb), " +
                            std::to_string(free_b >> 20) + " MiB are free");
         }
         vg_arena ar;
-        ck(Q4G(Malloc)((void **) &ar.base, p.total), "Malloc");
-        ar.size  = p.total;
-        ar.st    = rt.stream;
-        rep.vram = p.total;
+        if (job.persistent) {
+            ar.base  = rt.resident->arena;   // borrowed: the resident owns it, the destructor leaves it allocated
+            ar.size  = p.total;
+            ar.owned = false;
+            rep.vram = rt.resident->arena_bytes + resident_weight_bytes(m);
+        } else {
+            ck(Q4G(Malloc)((void **) &ar.base, p.total), "Malloc");
+            ar.size = p.total;
+            ar.st   = rt.stream;
+            rep.vram = p.total;
+        }
+        const q4::vision_gpu_model & M = job.persistent ? rt.resident->model : m;
 
         const int64_t N = p.N, R = p.R, E = p.E, F = p.F, H = p.H, D = p.D, K = p.K, Hm = p.Hm, O = p.O;
         float *       cur  = ar.take<float>((size_t) (N * E));
@@ -349,10 +515,10 @@ bool vision_run(const q4::vision_gpu_model & m, const q4::vision_gpu_job & job, 
         float *       kh   = ar.take<float>((size_t) (2 * N * D));
         float *       vt   = kh + N * D;
         float *       rope = ar.take<float>((size_t) (N * D));
-        uint8_t *     slot = ar.take<uint8_t>(W_SLOT_BYTES);
-        float *       vec  = ar.take<float>((size_t) (10 * E + F));
-        float *       gv   = ar.take<float>((size_t) (5 * E + Hm + O));
-        uint16_t *    gtab = ar.take<uint16_t>(65536);
+        uint8_t *     slot = job.persistent ? nullptr : ar.take<uint8_t>(W_SLOT_BYTES);
+        float *       vec  = job.persistent ? nullptr : ar.take<float>((size_t) (10 * E + F));
+        float *       gv   = job.persistent ? nullptr : ar.take<float>((size_t) (5 * E + Hm + O));
+        uint16_t *    gtab = job.persistent ? nullptr : ar.take<uint16_t>(65536);
         q4g_tc_bufs   tb{};
         if (fp22) {
             tb.w16        = ar.take<uint16_t>((size_t) p.w16);
@@ -444,7 +610,7 @@ bool vision_run(const q4::vision_gpu_model & m, const q4::vision_gpu_job & job, 
         // y (T rows of w.n_out) = x (T rows of w.n_in) times w's rows: the weight goes over in chunks of rows as stored.
         // x is rounded to BF16 first for a BF16 w when the CPU tower would (each such x is read by this matmul only).
         auto lin = [&](const q4::vision_gpu_mat & w, float * x, int64_t T, float * y) {
-            if (m.round_bf16 && w.type == q4::T_BF16) {
+            if (M.round_bf16 && w.type == q4::T_BF16) {
                 q4a_vround v;
                 v.x     = x;
                 v.total = T * w.n_in;
@@ -454,8 +620,18 @@ bool vision_run(const q4::vision_gpu_model & m, const q4::vision_gpu_job & job, 
                 }
                 launched("bf16 rounding");
             }
-            const size_t  row_b = (size_t) w.n_in * elem_size(w.type);
-            const int64_t rows  = std::max<int64_t>(1, (int64_t) (W_SLOT_BYTES / row_b));
+            const size_t row_b = (size_t) w.n_in * elem_size(w.type);
+            if (job.persistent) {   // the whole matrix is already on the device
+                q4_wdesc d{};
+                d.data      = w.data;
+                d.row_bytes = row_b;
+                d.type      = w.type;
+                d.n_in      = (int32_t) w.n_in;
+                d.n_out     = (int32_t) w.n_out;
+                gemm(d, x, w.n_in, T, y, w.n_out);
+                return;
+            }
+            const int64_t rows = std::max<int64_t>(1, (int64_t) (W_SLOT_BYTES / row_b));
             for (int64_t o0 = 0; o0 < w.n_out; o0 += rows) {
                 const int64_t ro = std::min(rows, w.n_out - o0);
                 up(slot, w.data + (size_t) o0 * row_b, (size_t) ro * row_b);
@@ -470,16 +646,18 @@ bool vision_run(const q4::vision_gpu_model & m, const q4::vision_gpu_job & job, 
         };
 
         // --- the globals ----------------------------------------------------------------------------------------------
-        const float *    d_patch_b = up_vec(gv, m.patch_b, E);
-        const float *    d_pre_w   = up_vec(gv + E, m.pre_ln_w, E);
-        const float *    d_pre_b   = up_vec(gv + 2 * E, m.pre_ln_b, E);
-        const float *    d_post_w  = up_vec(gv + 3 * E, m.post_ln_w, E);
-        const float *    d_post_b  = up_vec(gv + 4 * E, m.post_ln_b, E);
-        const float *    d_mm0_b   = up_vec(gv + 5 * E, m.mm0_b, Hm);
-        const float *    d_mm2_b   = up_vec(gv + 5 * E + Hm, m.mm2_b, O);
+        const float *    d_patch_b = job.persistent ? M.patch_b  : up_vec(gv, M.patch_b, E);
+        const float *    d_pre_w   = job.persistent ? M.pre_ln_w : up_vec(gv + E, M.pre_ln_w, E);
+        const float *    d_pre_b   = job.persistent ? M.pre_ln_b : up_vec(gv + 2 * E, M.pre_ln_b, E);
+        const float *    d_post_w  = job.persistent ? M.post_ln_w : up_vec(gv + 3 * E, M.post_ln_w, E);
+        const float *    d_post_b  = job.persistent ? M.post_ln_b : up_vec(gv + 4 * E, M.post_ln_b, E);
+        const float *    d_mm0_b   = job.persistent ? M.mm0_b    : up_vec(gv + 5 * E, M.mm0_b, Hm);
+        const float *    d_mm2_b   = job.persistent ? M.mm2_b    : up_vec(gv + 5 * E + Hm, M.mm2_b, O);
         const uint16_t * d_gelu    = nullptr;
-        if (m.gelu_table != nullptr) {
-            up(gtab, m.gelu_table, 65536 * sizeof(uint16_t));
+        if (job.persistent) {
+            d_gelu = M.gelu_table;
+        } else if (M.gelu_table != nullptr) {
+            up(gtab, M.gelu_table, 65536 * sizeof(uint16_t));
             d_gelu = gtab;
         }
         const int32_t gelu_mode = d_gelu != nullptr ? q4_vgelu_table : q4_vgelu_formula;
@@ -496,12 +674,12 @@ bool vision_run(const q4::vision_gpu_model & m, const q4::vision_gpu_job & job, 
         up(ln, job.pe, (size_t) (N * E) * sizeof(float));
         up(rope, job.rope, (size_t) (N * D) * sizeof(float));
         q4::vision_gpu_mat pw0, pw1;
-        pw0.data  = reinterpret_cast<const uint8_t *>(m.patch_w0);
+        pw0.data  = reinterpret_cast<const uint8_t *>(M.patch_w0);
         pw0.type  = q4::T_F32;
         pw0.n_in  = K;
         pw0.n_out = E;
         pw1       = pw0;
-        pw1.data  = reinterpret_cast<const uint8_t *>(m.patch_w1);
+        pw1.data  = reinterpret_cast<const uint8_t *>(M.patch_w1);
         lin(pw0, c0, N, cur);
         lin(pw1, c1, N, tmp);
         vadd(cur, cur, tmp, d_patch_b, ln, N, E, q4_vgelu_none, nullptr, "patch embedding");
@@ -511,15 +689,15 @@ bool vision_run(const q4::vision_gpu_model & m, const q4::vision_gpu_job & job, 
 
         // --- the blocks -----------------------------------------------------------------------------------------------
         const float scale = 1.0f / std::sqrt((float) D);
-        for (const q4::vision_gpu_layer & L : m.layers) {
-            const float * ln1_w  = up_vec(vec, L.ln1_w, E);
-            const float * ln1_b  = up_vec(vec + E, L.ln1_b, E);
-            const float * o_b    = up_vec(vec + 2 * E, L.o_b, E);
-            const float * ln2_w  = up_vec(vec + 3 * E, L.ln2_w, E);
-            const float * ln2_b  = up_vec(vec + 4 * E, L.ln2_b, E);
-            const float * down_b = up_vec(vec + 5 * E, L.down_b, E);
-            const float * qkv_b  = up_vec(vec + 6 * E, L.qkv_b, 3 * E);
-            const float * up_b   = up_vec(vec + 9 * E, L.up_b, F);
+        for (const q4::vision_gpu_layer & L : M.layers) {
+            const float * ln1_w  = job.persistent ? L.ln1_w  : up_vec(vec, L.ln1_w, E);
+            const float * ln1_b  = job.persistent ? L.ln1_b  : up_vec(vec + E, L.ln1_b, E);
+            const float * o_b    = job.persistent ? L.o_b    : up_vec(vec + 2 * E, L.o_b, E);
+            const float * ln2_w  = job.persistent ? L.ln2_w  : up_vec(vec + 3 * E, L.ln2_w, E);
+            const float * ln2_b  = job.persistent ? L.ln2_b  : up_vec(vec + 4 * E, L.ln2_b, E);
+            const float * down_b = job.persistent ? L.down_b : up_vec(vec + 5 * E, L.down_b, E);
+            const float * qkv_b  = job.persistent ? L.qkv_b  : up_vec(vec + 6 * E, L.qkv_b, 3 * E);
+            const float * up_b   = job.persistent ? L.up_b   : up_vec(vec + 9 * E, L.up_b, F);
 
             layer_norm(cur, ln, N, ln1_w, ln1_b, "ln1");
             float * qkv = big;
@@ -602,9 +780,9 @@ bool vision_run(const q4::vision_gpu_model & m, const q4::vision_gpu_job & job, 
             layer_norm(cur, cur, N, d_post_w, d_post_b, "post-LayerNorm");
         }
         float * mhid = big;
-        lin(m.mm0, cur, R, mhid);
+        lin(M.mm0, cur, R, mhid);
         vadd(mhid, mhid, nullptr, d_mm0_b, nullptr, R, Hm, gelu_mode, d_gelu, "merger gelu");
-        lin(m.mm2, mhid, R, tmp);
+        lin(M.mm2, mhid, R, tmp);
         if (d_mm2_b != nullptr) {
             vadd(tmp, tmp, nullptr, d_mm2_b, nullptr, R, O, q4_vgelu_none, nullptr, "merger bias");
         }
@@ -632,14 +810,24 @@ bool vision_run(const q4::vision_gpu_model & m, const q4::vision_gpu_job & job, 
 namespace q4 {
 
 uint64_t vision_reserve_bytes(const vision_gpu_model & m, int64_t max_rows) {
-    // N = 4 patches per merged row; the FP22 plan is the larger of the two GEMM paths (tensor cores or canonical)
+    // N = 4 patches per merged row; the FP22 plan is the larger of the two GEMM paths (tensor cores or canonical).
+    // Strict mode keeps both the worst-case arena and the tower's weights resident on the card.
     const int64_t rows = std::max<int64_t>(1, max_rows);
-    return plan_for(m, 4 * rows, rows, (int64_t) 128 << 20, true).total;
+    return plan_for(m, 4 * rows, rows, (int64_t) 128 << 20, true).total + resident_weight_bytes(m);
 }
 
 void register_vision_gpu() {
     set_vision_gpu(&vision_run);
     set_vision_gpu_reserve(&vision_reserve_bytes);
+}
+
+void release_vision_gpu() {
+    std::lock_guard<std::mutex> lock(runtime_mu());
+    for (auto & kv : runtime_devices()) {
+        vg_runtime & rt = kv.second;
+        std::lock_guard<std::mutex> lk(rt.mu);
+        rt.resident.reset();
+    }
 }
 
 }  // namespace q4

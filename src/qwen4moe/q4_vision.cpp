@@ -1052,6 +1052,11 @@ vision_output vision_tower::impl::run(const rgb_image & f0, const rgb_image & f1
             job.rope  = rope.data();
             job.out   = out.embd.data();
             job.keep_free = opt.gpu_keep_free;
+            job.persistent = opt.gpu_strict;
+            if (opt.gpu_strict) {
+                const int64_t f = (int64_t) hp.factor();
+                job.max_rows = std::max<int64_t>(R, hp.image_max_pixels / (f * f));
+            }
             vision_gpu_report rep;
             if (fn(gpu_model(), job, opt.gpu_device, gpu_error, rep)) {
                 out.on       = rep.device.empty() ? std::string("gpu") : rep.device;

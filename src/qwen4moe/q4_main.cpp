@@ -1066,6 +1066,9 @@ int run(int argc, char ** argv) {
     }
 #if defined(Q4_WITH_CUDA)
     q4::register_vision_gpu();  // the vision tower's GPU runner (gpu/q4g_vision.cu); --vision-gpu off skips it
+    struct vision_gpu_cleanup {
+        ~vision_gpu_cleanup() { q4::release_vision_gpu(); }
+    } release_resident_vision;  // built before any allocation, so it runs before driver/emulator static teardown
 #endif
     args              a;
     const std::string bad = parse_args(argc, argv, a);
