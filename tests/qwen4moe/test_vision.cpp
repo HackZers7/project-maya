@@ -2453,6 +2453,12 @@ void part_gpu_strict() {
         o.gpu                = true;
         q4::vision_tower tw(*mp, o);
         CHECK(tw.gpu_reserve_bytes(64) == 64ull * 4096ull);
+        // the strict reserve uses smart_resize's real row cap (image_max_pixels / factor^2), not max_rows()'s 4x bound
+        const q4::mmproj_hparams & hp = mp->hp();
+        const int64_t              f  = (int64_t) hp.factor();
+        const int64_t              cap = hp.image_max_pixels / (f * f);
+        CHECK(cap > 0 && tw.max_rows() == 4 * cap);
+        CHECK(tw.gpu_reserve_bytes(cap) == (uint64_t) cap * 4096ull);
         const q4::vision_output soft = tw.encode(pic, 0);
         CHECK(soft.on == "cpu" && soft.gpu_error == "mock GPU refusal");
 

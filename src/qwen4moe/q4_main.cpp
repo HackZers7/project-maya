@@ -1308,7 +1308,7 @@ int run(int argc, char ** argv) {
             if (a.vram_gb > 0.0) {   // (--reserve-gb: the memory the plan must leave free on the card)
                 g.vram_reserve = (uint64_t) (a.vram_gb * (double) (1u << 30));
             }
-            g.vram_reserve += strict_vision_reserve;
+            g.vision_reserve = strict_vision_reserve;   // only devices[0] runs the tower; other cards keep their room
             if (!a.gpus_wanted.empty()) {
                 g.devices = a.gpus_wanted;
             } else if (!a.layer_split_given) {
@@ -1410,7 +1410,11 @@ int run(int argc, char ** argv) {
             q4::vision_options vo;
             vo.n_threads = threads;
             q4::vision_tower probe(*strict_mp, vo);
-            strict_vision_reserve = probe.gpu_reserve_bytes(probe.max_rows());
+            // smart_resize caps a still picture at image_max_pixels / factor^2 merged rows (not max_rows(), whose
+            // 4x bound would reserve four times the arena the tower can ever need)
+            const q4::mmproj_hparams & mh = strict_mp->hp();
+            const int64_t              f  = (int64_t) mh.factor();
+            strict_vision_reserve = probe.gpu_reserve_bytes(mh.image_max_pixels / (f * f));
         } catch (const std::exception & e) {
             return fail(std::string("--vision-gpu-strict on: ") + e.what(), 2);
         }

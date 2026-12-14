@@ -57,4 +57,12 @@ Validation on this host:
   `test_response_jobs` vision encoder fixture).
 - `tools/qwen4/parity_inventory.py --write` regenerated `PARITY.md`; its check
   still reports the pre-existing `MAYA_MODELS_DIRS` row gap from `d9a3fd0c`.
-- Not verified here: real NVIDIA GPU execution (no CUDA GPU on this host).
+- Real-hardware follow-up (RTX 3090 + RTX 5090, `--gpus 0,1`, `--image-max-tokens 8192`):
+  the first version reserved 4332 MiB on *both* cards because it sized the arena
+  from `vision_tower::max_rows()` (a 4x safety bound) and added it to the shared
+  `vram_reserve`. Fixed by sizing from the real `smart_resize` cap
+  (`image_max_pixels / factor^2` = 8192 rows, 1309 MiB for `mmproj-F32.gguf`) and
+  adding `gpu_backend_options::vision_reserve` applied only to `devices[0]`
+  (`reserve_for(d)` / `q4_mem_plan_multi(..., dev0_extra_reserve)`). 48/48 C++
+  tests and `q4_gpu_test_vision_gpu_w16` pass after the fix.
+- Not verified here: real NVIDIA GPU execution after this reserve fix.
