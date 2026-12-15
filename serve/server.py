@@ -4675,6 +4675,14 @@ class Service:
             out["env"] = {**(out.get("env") or {}), **env}
         if "vision" in opts:
             out = models.apply(out, {"images": bool(opts["vision"])})
+        if "ctx-size" in opts:
+            args = models.set_flag(list(out.get("args") or []), "--max-context", int(opts["ctx-size"]))
+            out["args"] = models.drop_flag(args, "--ctx")
+        if "vision-device" in opts:
+            gpu = opts["vision-device"] == "gpu"
+            strict = gpu and opts.get("vision", True) is not False
+            args = models.set_flag(list(out.get("args") or []), "--vision-gpu", "on" if gpu else "off")
+            out["args"] = models.set_flag(args, "--vision-gpu-strict", "on" if strict else "off")
         if isinstance(opts.get("lora"), str):
             p = models.lora_resolve(self.models_root(), opts["lora"])
             if p is None:
@@ -4693,10 +4701,22 @@ class Service:
         info = getattr(self.engine, "info", None) or {}
         tower = info.get("vision")
         spawn = getattr(self.engine, "spawn", None)
+        args = list(spawn[1]) if isinstance(spawn, tuple) and len(spawn) > 1 else []
         env = spawn[4] if isinstance(spawn, tuple) and len(spawn) > 4 else None
+        device = info.get("vision_on")
+        if device not in ("gpu", "cpu"):
+            flag_v = models.flag(args, "--vision-gpu")
+            if flag_v not in ("on", "off"):
+                flag_v = (env or {}).get("MAYA_Q4_VISION_GPU")
+            device = {"on": "gpu", "off": "cpu"}.get(str(flag_v or "").strip().lower(), "cpu")
+        ctx = getattr(self.engine, "max_context", None) or \
+            models.flag(args, "--max-context") or models.flag(args, "--ctx")
         return {"vision": self.vision is not None or (tower is not None and str(tower) not in ("off", "0", "False")),
                 "HY4_PP": (env or {}).get("HY4_PP"),
-                "lora": str(self._lora_path) if self._lora_path else None}
+                "lora": str(self._lora_path) if self._lora_path else None,
+                "vision-device": device,
+                "vision-device-strict": models.flag(args, "--vision-gpu-strict") == "on",
+                "ctx-size": int(ctx) if ctx else None}
 
     def _load_options_check(self, cfg: dict, desired: dict, tower: bool = False, running: bool = True):
         """The request's own errors, before anything is torn down: an impossible pair on an hy4 model (vision and
@@ -4719,6 +4739,34 @@ class Service:
                 models.lora_resolve(self.models_root(), desired["lora"])   # (400: missing, wrong suffix, or outside)
             elif desired["lora"] is True and models.lora_file(cfg) is None and (not running or self._lora_path is None):
                 raise ValueError("load-options: lora: true, but no adapter is loaded or configured for this model")
+        for key in ("vision-device", "ctx-size"):
+            if key in desired and models.family(cfg) != "qwen4moe":
+                raise ValueError(f"load-options: {key}: only Qwen4 (qwen4moe) models support this option")
+        if desired.get("vision-device") == "gpu" and desired.get("vision", True) is not False:
+            if not models.qwen4moe_pictures(cfg):
+                raise ValueError("load-options: vision-device: gpu needs a Qwen4 config with an mmproj projector")
+            if (cfg.get("backend") or "cuda") != "cuda":
+                raise ValueError("load-options: vision-device: gpu needs the CUDA backend (this config's backend "
+                                 f"is {cfg.get('backend') or 'cpu'})")
+            if "--repeatable" in [str(a) for a in cfg.get("args") or []]:
+                raise ValueError("load-options: vision-device: gpu cannot be combined with --repeatable in this "
+                                 "config")
+        if "ctx-size" in desired:
+            want = int(desired["ctx-size"])
+            if running and (cfg.get("installer") or {}).get("family") == "qwen4moe":
+                trained = self.trained_context
+                if trained is None:
+                    trained = models.trained_context_of(cfg)
+                info = getattr(self.engine, "info", None) or {}
+                lim = models.context_range(trained, getattr(self.engine, "max_context", 0) or want,
+                                           str(info.get("engine_kind") or ""))
+            else:
+                cfg_args = [str(a) for a in cfg.get("args") or []]
+                cur = int(models.flag(cfg_args, "--max-context") or models.flag(cfg_args, "--ctx") or 0)
+                lim = models.context_range(models.trained_context_of(cfg), cur or want)
+            if not lim["min"] <= want <= lim["max"]:
+                raise ValueError(f"load-options: ctx-size: must be between {lim['min']} and {lim['max']} tokens, "
+                                 f"not {want}")
 
     def _load_options_remember(self, name: str, desired: dict | None):
         """Remember `desired` (None: nothing asked, none remembered) as the "load-options" of the config file `name`;
@@ -9693,12 +9741,16 @@ def maya_parts(a, cfg, config: Path):
             print(f"[maya] images: the model's vision tower runs in the engine, up to {v.g.max_pixels} pixels "
                   f"({v.g.max_tokens} tokens) a picture", flush=True)
         elif v is None and not vcfg and eng.info.get("vision") == "qwen4moe":
-            # Qwen4 (maya-qwen4moe): the engine's own Qwen3-VL tower, on its CPU, when a picture arrives; the server
-            # resizes the pictures and the engine reads their rows at the prompt's image tokens (serve/qwen4moe_vision.py)
+            # Qwen4 (maya-qwen4moe): the engine's own Qwen3-VL tower when a picture arrives - on the GPU in a CUDA
+            # build (INFO vision_on=gpu; VRAM only while a picture is read, the CPU if the GPU cannot), else on the
+            # CPU; the server resizes the pictures and the engine reads their rows at the prompt's image tokens
+            # (serve/qwen4moe_vision.py)
             v = qwen4moe_vision.Vision(qwen4moe_vision.Geometry.from_info(eng.info),
                                        picture_dir("maya-qwen4moe-pictures-"), Vision.load)
-            print(f"[maya] images: Qwen4's vision tower runs in the engine, on the CPU, up to {v.g.max_pixels} "
-                  f"pixels ({v.g.max_tokens} tokens) a picture; nothing of it is kept on a GPU", flush=True)
+            where = ("on the GPU while a picture is read (the CPU if the GPU cannot)"
+                     if eng.info.get("vision_on") == "gpu" else "on the CPU")
+            print(f"[maya] images: Qwen4's vision tower runs in the engine, {where}, up to {v.g.max_pixels} "
+                  f"pixels ({v.g.max_tokens} tokens) a picture", flush=True)
         elif v is None and not vcfg and eng.info.get("vision") == "off":
             # (DeepSeek-V4.1: its tower did not load - the engine's NOTE line above says why; no pictures offered)
             print("[maya] images: OFF - pictures are refused until the vision tower loads (see the line above)",

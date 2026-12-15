@@ -388,7 +388,7 @@ class dev_backend final : public q4::backend {
         const q4::os::memory_info mi    = q4::os::query_memory();
         uint64_t                  min_avail = UINT64_MAX;
         for (int d = 0; d < n_dev_; ++d) {
-            min_avail = std::min(min_avail, q4_dev_usable(dis[(size_t) d], opt.vram_reserve, mi, knobs.cap_for(d)));
+            min_avail = std::min(min_avail, q4_dev_usable(dis[(size_t) d], reserve_for(d), mi, knobs.cap_for(d)));
         }
         Tc_ = (int32_t) std::min<uint32_t>(opt.n_ubatch, 4096);
         if ((di0.backend == "cuda" || di0.backend == "hip") && opt.n_ubatch == 512) {
@@ -2806,7 +2806,7 @@ class dev_backend final : public q4::backend {
                         for (int32_t il = il0; il < il1; ++il) {
                             need += lbytes[(size_t) il];
                         }
-                        const uint64_t u = q4_dev_usable(dis[(size_t) d], opt_.vram_reserve + extra, mi, knobs.cap_for(d));
+                        const uint64_t u = q4_dev_usable(dis[(size_t) d], reserve_for(d, extra), mi, knobs.cap_for(d));
                         if (need > u) {
                             even_fits = false;
                             break;
@@ -2839,7 +2839,7 @@ class dev_backend final : public q4::backend {
                         std::vector<uint64_t> u_dev((size_t) n_dev_, 0);
                         for (int d = 0; d < n_dev_; ++d) {
                             u_dev[(size_t) d] =
-                                q4_dev_usable(dis[(size_t) d], opt_.vram_reserve + extra, mi, knobs.cap_for(d));
+                                q4_dev_usable(dis[(size_t) d], reserve_for(d, extra), mi, knobs.cap_for(d));
                         }
                         auto dev_range_need = [&](int d, int32_t il0, int32_t il1) -> uint64_t {
                             const bool has_head_d = (d == head_dev_);
@@ -2994,7 +2994,7 @@ class dev_backend final : public q4::backend {
                     } else {
                         wo0.split.resize((size_t) n_dev_, 1.0f);
                         for (int d = 0; d < n_dev_; ++d) {
-                            const uint64_t u        = q4_dev_usable(dis[(size_t) d], opt_.vram_reserve + extra, mi, knobs.cap_for(d));
+                            const uint64_t u        = q4_dev_usable(dis[(size_t) d], reserve_for(d, extra), mi, knobs.cap_for(d));
                             const uint64_t overhead = dev_base_fixed(d, lay.bytes) + (d == head_dev_ ? head_mtp : 0);
                             const uint64_t room     = sub0(u, overhead);
                             wo0.split[(size_t) d]   = (float) std::max<double>((double) room, 1.0);
@@ -3094,7 +3094,7 @@ class dev_backend final : public q4::backend {
         if (n_dev_ == 1) {
             wo.layer_counts.clear();
             const q4_mem_split ms =
-                q4_mem_plan(m_, wo, dis[0], opt_.vram_reserve + extra, opt_.ram_experts, needs[0], knobs, plan_);
+                q4_mem_plan(m_, wo, dis[0], reserve_for(0, extra), opt_.ram_experts, needs[0], knobs, plan_);
             kv_ram[0]        = ms.kv_ram;
             kv_vram_pages[0] = ms.kv_vram_pages;
             kv_ram_pages[0]  = ms.kv_ram_pages;
@@ -3103,7 +3103,7 @@ class dev_backend final : public q4::backend {
             notes            = ms.notes;
         } else {
             const q4_mem_split_multi ms = q4_mem_plan_multi(m_, wo, dis, opt_.vram_reserve + extra, opt_.ram_experts,
-                                                            needs, knobs, plan_);
+                                                            needs, knobs, plan_, opt_.vision_reserve);
             kv_ram        = ms.kv_ram;
             kv_vram_pages = ms.kv_vram_pages;
             kv_ram_pages  = ms.kv_ram_pages;
@@ -3873,7 +3873,7 @@ class dev_backend final : public q4::backend {
             return base;  // (the plan proper reports what is wrong)
         }
         for (size_t d = 0; d < dis.size(); ++d) {
-            usable += q4_dev_usable(dis[d], opt.vram_reserve, mi, knobs.cap_for((int) d));
+            usable += q4_dev_usable(dis[d], reserve_for((int) d), mi, knobs.cap_for((int) d));
         }
         uint64_t kv = 0;
         for (uint32_t il = 0; il < hp.n_layer && il < hp.is_recr.size(); ++il) {
@@ -5881,6 +5881,12 @@ class dev_backend final : public q4::backend {
         for (dev_part & pt : parts_) {
             upload_pages_dev(pt, force);
         }
+    }
+
+    // The strict GPU vision tower lives on the first selected device only: its extra reserve never shrinks the
+    // other cards' share of the layer split.
+    uint64_t reserve_for(int d, uint64_t extra = 0) const {
+        return opt_.vram_reserve + extra + (d == 0 ? opt_.vision_reserve : 0);
     }
 
     const q4::model &                m_;

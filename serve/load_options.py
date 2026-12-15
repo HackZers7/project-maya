@@ -3,11 +3,13 @@ the sticky desired state kept per model, the engine environment it exports, and 
 reload - all the pure parts, no server, no engine.
 
 The field is a JSON object in the request body whose keys are a strict whitelist (KEYS): vision and HY4_PP take JSON
-booleans, and lora (Qwen4's output-head adapter) takes a boolean or an adapter path string ("" unloads); anything
-else is the request's own error, before any reload work runs.  Semantics, in short:
+booleans, lora (Qwen4's output-head adapter) takes a boolean or an adapter path string ("" unloads), vision-device
+(Qwen4's tower placement) takes "cpu" or "gpu", and ctx-size takes a positive integer token count; anything else is
+the request's own error, before any reload work runs.  Semantics, in short:
 
-  parse(req)          the body's "load-options" as {vision: bool, HY4_PP: bool, lora: bool | str} - only the keys
-                      the body carries - or None when it carries none.  A bad field raises ValueError (400).
+  parse(req)          the body's "load-options" as {vision: bool, HY4_PP: bool, lora: bool | str,
+                      vision-device: str, ctx-size: int} - only the keys the body carries - or None when it carries
+                      none.  A bad field raises ValueError (400).
   merge(stored, incoming)   the sticky desired set: the stored keys with the incoming ones over-written, as a new
                       dict (a request without the field leaves the desired state as it is; rolling back is an
                       explicit request with the opposite value).
@@ -28,14 +30,16 @@ and owns the per-model map and the reload; this is its vocabulary.
 """
 from __future__ import annotations
 
-KEYS = ("vision", "HY4_PP", "lora")    # the strict whitelist: extending it is an explicit code change
+KEYS = ("vision", "HY4_PP", "lora", "vision-device", "ctx-size")    # the strict whitelist
 HY4_FAMILY = "hy4"
+VISION_DEVICES = ("cpu", "gpu")
 
 
 def parse(req: dict | None) -> dict | None:
     """The body's "load-options": the whitelisted keys it carries - or None when the body has no such field (an
     explicit {} is a present field that asks for nothing, not None).  vision and HY4_PP are strictly JSON booleans;
-    lora is a JSON boolean or a string path ("" unloads).  Anything else raises ValueError naming it (400)."""
+    lora is a JSON boolean or a string path ("" unloads); vision-device is "cpu" or "gpu"; ctx-size is a positive
+    JSON integer (tokens per sequence).  Anything else raises ValueError naming it (400)."""
     if not isinstance(req, dict) or "load-options" not in req:
         return None
     opts = req["load-options"]
@@ -48,6 +52,12 @@ def parse(req: dict | None) -> dict | None:
         if key == "lora":
             if not isinstance(value, (bool, str)) or "\x00" in (value if isinstance(value, str) else ""):
                 raise ValueError(f"load-options: lora: true, false or an adapter path, not {value!r}")
+        elif key == "vision-device":
+            if not isinstance(value, str) or value not in VISION_DEVICES:
+                raise ValueError(f"load-options: vision-device: 'cpu' or 'gpu', not {value!r}")
+        elif key == "ctx-size":
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"load-options: ctx-size: a positive integer (tokens), not {value!r}")
         elif not isinstance(value, bool):    # (strictly a JSON boolean: 1 or "true" is not one)
             raise ValueError(f"load-options: {key}: true or false, not {value!r}")
         out[key] = value
@@ -74,6 +84,8 @@ def export_env(opts: dict | None) -> dict:
         out["HY4_PP"] = "1" if opts["HY4_PP"] else "0"
     if "vision" in opts:
         out["HY4_VISION"] = "1" if opts["vision"] else "0"
+    if "vision-device" in opts:
+        out["MAYA_Q4_VISION_GPU"] = "on" if opts["vision-device"] == "gpu" else "off"
     return out
 
 
@@ -81,7 +93,8 @@ def needs_reload(desired: dict | None, loaded: dict | None) -> bool:
     """Does any launch-time key the request asked for diverge from the loaded state?  `lora` never forces a reload:
     the server swaps it in the running engine.  A key absent from the desired set is not enforced: if the client
     never sent HY4_PP, the engine runs with whatever it has.  Unset HY4_PP means PP off, unset/false vision means no
-    vision."""
+    vision, unset vision-device means cpu.  Asking for vision-device "gpu" on an engine that was not spawned in
+    strict GPU-vision mode (guaranteed VRAM, no CPU fallback) forces a reload even if the tower was already on."""
     if not desired:
         return False
     loaded = loaded or {}
@@ -93,6 +106,14 @@ def needs_reload(desired: dict | None, loaded: dict | None) -> bool:
                 return True
         elif key == "HY4_PP":
             if bool(want) != _pp_on(loaded.get("HY4_PP")):
+                return True
+        elif key == "vision-device":
+            if want != (loaded.get("vision-device") or "cpu"):
+                return True
+            if want == "gpu" and loaded.get("vision-device-strict") is not True:
+                return True
+        elif key == "ctx-size":
+            if loaded.get("ctx-size") is None or int(want) != int(loaded["ctx-size"]):
                 return True
     return False
 

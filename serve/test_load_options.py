@@ -70,6 +70,28 @@ class Parse(unittest.TestCase):
         self.assertFalse(LO.needs_reload({"lora": False}, {"lora": "adapters/fix.gguf"}))
         self.assertTrue(LO.needs_reload({"vision": True, "lora": "adapters/fix.gguf"}, {"vision": False}))
 
+    def test_vision_device_accepts_cpu_and_gpu_only(self):
+        for value in ("cpu", "gpu"):
+            with self.subTest(value=value):
+                self.assertEqual(LO.parse({"load-options": {"vision-device": value}}), {"vision-device": value})
+        for value in ("auto", "GPU", "", True, False, 1, 0, None):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError) as cm:
+                    LO.parse({"load-options": {"vision-device": value}})
+                self.assertIn("vision-device", str(cm.exception))
+                self.assertIn(repr(value), str(cm.exception))
+
+    def test_ctx_size_accepts_positive_json_integers(self):
+        for value in (4096, 32768, 131072):
+            with self.subTest(value=value):
+                self.assertEqual(LO.parse({"load-options": {"ctx-size": value}}), {"ctx-size": value})
+        for value in (True, False, "32768", 32768.0, 0, -4096, None):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError) as cm:
+                    LO.parse({"load-options": {"ctx-size": value}})
+                self.assertIn("ctx-size", str(cm.exception))
+                self.assertIn(repr(value), str(cm.exception))
+
 
 class Merge(unittest.TestCase):
     def test_none_friendly(self):
@@ -106,6 +128,11 @@ class Export(unittest.TestCase):
         self.assertEqual(LO.export_env(None), {})
         self.assertEqual(LO.export_env({}), {})
         self.assertEqual(LO.export_env({"vision": True, "HY4_PP": True}), {"HY4_VISION": "1", "HY4_PP": "1"})
+
+    def test_vision_device_to_qwen4_env(self):
+        self.assertEqual(LO.export_env({"vision-device": "gpu"}), {"MAYA_Q4_VISION_GPU": "on"})
+        self.assertEqual(LO.export_env({"vision-device": "cpu"}), {"MAYA_Q4_VISION_GPU": "off"})
+        self.assertEqual(LO.export_env({"ctx-size": 32768}), {})
 
 
 class Compare(unittest.TestCase):
@@ -146,6 +173,19 @@ class Compare(unittest.TestCase):
         self.assertFalse(LO.needs_reload({"vision": True}, {"vision": True, "HY4_PP": "1"}))
         self.assertFalse(LO.needs_reload({"HY4_PP": True}, {"HY4_PP": "1", "vision": True}))
 
+    def test_vision_device_and_ctx_size_force_reload_when_divergent(self):
+        self.assertTrue(LO.needs_reload({"vision-device": "gpu"}, {"vision-device": "cpu"}))
+        self.assertTrue(LO.needs_reload({"vision-device": "gpu"}, {}))
+        self.assertTrue(LO.needs_reload({"vision-device": "gpu"}, {"vision-device": "gpu"}))  # not strict yet
+        self.assertFalse(LO.needs_reload({"vision-device": "gpu"},
+                                         {"vision-device": "gpu", "vision-device-strict": True}))
+        self.assertFalse(LO.needs_reload({"vision-device": "cpu"}, {}))
+
+        self.assertTrue(LO.needs_reload({"ctx-size": 32768}, {"ctx-size": 131072}))
+        self.assertTrue(LO.needs_reload({"ctx-size": 32768}, {}))
+        self.assertFalse(LO.needs_reload({"ctx-size": 32768}, {"ctx-size": 32768}))
+        self.assertFalse(LO.needs_reload({"vision": True}, {"vision": True, "ctx-size": 32768}))
+
     def test_both_keys_no_op_and_divergence(self):
         self.assertFalse(LO.needs_reload({"vision": True, "HY4_PP": False},
                                          {"vision": True, "HY4_PP": "0"}))
@@ -157,7 +197,7 @@ class Compare(unittest.TestCase):
 
 class Family(unittest.TestCase):
     def test_constants(self):
-        self.assertEqual(LO.KEYS, ("vision", "HY4_PP", "lora"))
+        self.assertEqual(LO.KEYS, ("vision", "HY4_PP", "lora", "vision-device", "ctx-size"))
         self.assertEqual(LO.HY4_FAMILY, "hy4")
 
     def test_vision_capability(self):

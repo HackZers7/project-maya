@@ -212,6 +212,9 @@ struct encode_image_options {
     int         n_threads = 0;    // 0: std::thread::hardware_concurrency()
     int32_t     image_min_tokens = 0;  // > 0: the pixel budget's lower end in tokens (default 8)
     int32_t     image_max_tokens = 0;  // > 0: its upper end (default 8192)
+    int         vision_device = 0;  // first selected CUDA device
+    bool        vision_gpu = true;  // the GPU runner when the build has one (--vision-gpu on|off)
+    uint64_t    keep_free  = 512ull << 20;  // VRAM the GPU runner leaves free (--reserve-gb)
 };
 
 struct encode_image_result {
@@ -229,6 +232,8 @@ struct encode_image_result {
     std::vector<int32_t> pos;
     double     ms     = 0.0;       // the first encode (cold)
     double     ms_warm = 0.0;      // the second (its weights in the caches)
+    std::string on;                // where the blocks ran: "cpu" or the GPU's name
+    std::string gpu_error;         // why the GPU runner said no ("" : it ran, or was not asked)
 };
 
 // Encodes the picture twice, writes the second pass's rows. Throws q4::error: the mmproj cannot be read, the picture

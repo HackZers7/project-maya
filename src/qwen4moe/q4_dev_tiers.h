@@ -146,7 +146,8 @@ struct q4_mem_split_multi {
 
 q4_mem_split_multi q4_mem_plan_multi(const q4::model & m, q4w_options wo, const std::vector<q4_dev_info> & dis,
                                      uint64_t vram_reserve, uint64_t ram_experts_opt,
-                                     const std::vector<q4_mem_need> & needs, const q4_mem_knobs & k, q4w_plan & plan);
+                                     const std::vector<q4_mem_need> & needs, const q4_mem_knobs & k, q4w_plan & plan,
+                                     uint64_t dev0_extra_reserve = 0);
 
 // The hot order of a profile file (q4w_options::hot); empty when path is empty. A profile is text: a first line
 // "q4-expert-profile <planned layers> <experts>", then "<layer> <expert> <count>" lines (any order; missing: 0). The

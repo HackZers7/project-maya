@@ -1857,16 +1857,19 @@ top-level body key, `load-options` (a JSON object). It is accepted on `POST /mod
 Maya's model API (`/api/chat`, `/api/generate`) do not take it: there the key is not read and has no effect, as before. On the
 completion routes the options apply to the model the server has loaded - no per-request model choice is added.
 
-The object's keys are a strict, closed list: `vision`, `HY4_PP` and `lora`; extending it is an explicit code change.
-An unknown key is a 400. `vision` and `HY4_PP` take strictly the JSON `true` or `false`; `lora` takes a JSON boolean
-or an adapter path string (`""` unloads). A number, `null` or `load-options` itself when it is not an object is a 400.
-Validation runs before any reload, on every route that takes the field.
+The object's keys are a strict, closed list: `vision`, `HY4_PP`, `lora`, `vision-device` and `ctx-size`; extending
+it is an explicit code change. An unknown key is a 400. `vision` and `HY4_PP` take strictly the JSON `true` or
+`false`; `lora` takes a JSON boolean or an adapter path string (`""` unloads); `vision-device` takes `"cpu"` or
+`"gpu"`; `ctx-size` takes a positive JSON integer. A `null`, a wrong type, or `load-options` itself when it is not
+an object is a 400. Validation runs before any reload, on every route that takes the field.
 
-| Key | `true` | `false` |
+| Key | Values | Meaning |
 | --- | --- | --- |
-| `vision` | the model's vision tower must be active: the engine's own tower or the server's encoder | a text-only load: no vision |
-| `HY4_PP` | the Hy4 engine is spawned with `HY4_PP=1` (the two-GPU pipeline; it still stays off, with its `INFO PP: off (<reason>)` line, where a load-time gate does not hold) | the engine keeps PP off |
-| `lora` (Qwen4) | keeps/loads the configured adapter | does not change the loaded slot (`""` unloads it, `"<path>.gguf"` swaps it in) |
+| `vision` | `true` / `false` | `true`: the model's vision tower must be active (the engine's own tower or the server's encoder); `false`: a text-only load |
+| `HY4_PP` | `true` / `false` | `true`: the Hy4 engine is spawned with `HY4_PP=1` (the two-GPU pipeline; where a load-time gate does not hold it still stays off with its `INFO PP: off (<reason>)` line); `false`: the engine keeps PP off |
+| `lora` (Qwen4) | `true` / `false` / `"<path>.gguf"` / `""` | `true`: keeps/loads the configured adapter; `false`: leaves the loaded slot unchanged; `""` unloads it; `"<path>.gguf"` swaps it in |
+| `vision-device` (Qwen4) | `"cpu"` / `"gpu"` | Where Qwen4's vision tower runs: `"cpu"` or `"gpu"` (strict mode, below). Separate from `vision`: `vision: false` turns vision off while remembering the chosen device |
+| `ctx-size` (Qwen4) | positive integer | Per-sequence context tokens (`--max-context`), within the same bounds as `/api/context` |
 
 Both keys also reach the engine as environment variables (`HY4_VISION` and `HY4_PP`, `1`/`0`): maya-hy4 reads
 `HY4_VISION` as `--vision`'s default, and a vision the server runs itself (the mmproj encoder) flips config-side, the
@@ -1900,7 +1903,23 @@ Two requests are a 400 before any reload:
   silent text-only load.
 
 `HY4_PP` on a model that is not Hy4 is not an error: it is proxied into the engine's environment, where nothing reads
-it, so it has no effect.
+it, so it has no effect. `vision-device` and `ctx-size` are Qwen4-only for now: on any other family they are a 400.
+`ctx-size` changes `--max-context` in memory only (unlike `/api/context`, it never writes the model's JSON config).
+
+**Strict GPU vision (`"vision-device": "gpu"`).** Unlike a plain `--vision-gpu on` / `MAYA_Q4_VISION_GPU=on` start
+(which allocates VRAM lazily per picture and falls back to the CPU tower when free VRAM is short), asking for `"gpu"`
+through `load-options` spawns `maya-qwen4moe` with `--vision-gpu on --vision-gpu-strict on`:
+
+- Before reloading, the server refuses (400) a non-CUDA config or one without an `--mmproj` projector.
+- The engine reserves the tower's VRAM (resident weights plus the worst-case activation arena sized by
+  `--image-max-tokens`) on the first GPU, on top of `--reserve-gb`, before placing the model's weights and KV cache.
+  The weights and workspace are uploaded once and stay in VRAM across pictures until the engine exits.
+- If the GPU runner is unavailable or the model, the requested `ctx-size` and the vision reserve do not fit, the
+  reload fails (503) and rolls back to the previous engine and options.
+- A picture the GPU cannot read fails with an error instead of silently falling back to the CPU tower.
+
+Omitting `vision-device` leaves the model's configured `--vision-gpu` / `MAYA_Q4_VISION_GPU` in charge; `"cpu"` spawns
+with `--vision-gpu off --vision-gpu-strict off`.
 
 **Unset `HY4_PP` means the serial loop, not PP on.** The engine enables the two-stage pipeline only when `HY4_PP` is set
 to a truthy value; with the variable absent it runs the serial loop and prints no `INFO PP:` line at all. So a
@@ -1912,8 +1931,8 @@ options apply to the loaded model):
 
 ```json
 {
-  "model": "hy4-flash-maya-xs",
-  "load-options": {"vision": false, "HY4_PP": true}
+  "model": "qwen4-35b-a3b",
+  "load-options": {"vision": true, "vision-device": "gpu", "ctx-size": 32768}
 }
 ```
 
