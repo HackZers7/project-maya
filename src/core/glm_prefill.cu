@@ -5828,7 +5828,8 @@ bool Glm5Model::prefill_run(const std::vector<int32_t>& tokens, std::string& err
             pos_ = p0 + T;
             for (Glm5Model* m = split_next_.get(); m != nullptr; m = m->split_next_.get()) m->pos_ = pos_;
             ++pf_->chunks;
-            if (prefill_progress && c + 1 < nc && !prefill_progress(pos_ - pos_start, n)) {
+            if (prefill_progress && maya::core::prefill_progress_due(c, nc) &&
+                !prefill_progress(pos_ - pos_start, n)) {
                 cancelled = true;
                 break;
             }
@@ -5932,7 +5933,7 @@ bool Glm5Model::prefill_run(const std::vector<int32_t>& tokens, std::string& err
                         fail(e2);
                         return;
                     }
-                    if (prefill_progress && c + 1 < nc &&
+                    if (prefill_progress && maya::core::prefill_progress_due(c, nc) &&
                         !prefill_progress(std::min<int64_t>(n, (int64_t) (c + 1) * Tc), n)) {
                         fail("cancelled");
                         return;
@@ -6145,7 +6146,7 @@ bool Glm5Model::prefill_run_tp(const std::vector<int32_t>& tokens, std::string& 
         pos_ = p0 + T;
         for (Glm5Model* m : M) m->pos_ = pos_;
         ++pf_->chunks;
-        if (prefill_progress && c + 1 < nc && !prefill_progress(pos_ - pos_start, n)) {
+        if (prefill_progress && maya::core::prefill_progress_due(c, nc) && !prefill_progress(pos_ - pos_start, n)) {
             cancelled = true;
             break;
         }
