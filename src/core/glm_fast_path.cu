@@ -1508,6 +1508,23 @@ bool Glm5Model::fast_setup(std::string& err) {
         }
         if (pool_b_.fixed > 0) avail = std::min(avail, (size_t) pool_b_.fixed * stride_max);   // (an APU's too)
         if (pool_b_.fixed > 0) room_u = std::min(room_u, (size_t) pool_b_.fixed * stride_max);
+        // a strict resident vision encoder on the first GPU (the server's MAYA_GLM_VISION_RESIDENT_MB): leave its
+        // measured footprint free beside the pool - never lent or reclaimed, so the pool is sized without it
+        const size_t vis_res = glmfast::vision_resident_bytes(dev_);
+        if (vis_res > 0) {
+            if (vis_res > avail) {
+                err = "glm fast: CUDA" + std::to_string(dev_) + " the resident vision encoder keeps " +
+                      std::to_string(vis_res >> 20) +
+                      " MiB of VRAM, more than the " + std::to_string(avail >> 20) +
+                      " MiB left after the weights, KV cache and reserve (use a smaller \"vision-max-tokens\" or "
+                      "context, or free VRAM on the first GPU)";
+                return false;
+            }
+            avail -= vis_res;
+            room_u -= std::min(room_u, vis_res);
+            std::fprintf(stderr, "glm fast: CUDA%d the resident vision encoder keeps %.2f GB of free VRAM "
+                                 "(the expert pool is sized without it)\n", dev_, (double) vis_res / 1073741824.0);
+        }
         // every layer gets the same number of slots: avail / sum(blob over layers)
         size_t blob_sum = 0;
         for (int il = l0_; il < lt_; ++il)
@@ -1538,6 +1555,7 @@ bool Glm5Model::fast_setup(std::string& err) {
         if (per < g.n_exp_used) {
             const char* const np_env = getenv("MAYA_GLM_NO_POOL");
             const char* const np_why = np_env != nullptr && std::atoi(np_env) == 0 ? "MAYA_GLM_NO_POOL=0 is set"
+                                       : vis_res > 0       ? "the resident vision encoder keeps part of this GPU's VRAM"
                                        : n_parts_ != 1     ? "the model is split over several GPUs"
                                        : dflash_on_        ? "a DFlash drafter is loaded - start without it"
                                        : seq_count() > 1   ? "--parallel is above 1 - start with --parallel 1"

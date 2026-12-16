@@ -498,8 +498,8 @@ class VisionAndContext(Harness):
         self.assertEqual((self.spawned, self.svc._load_options_map), ([], {}))
 
     def test_gpu_device_requires_cuda_backend_and_mmproj(self):
-        # non-Qwen4 model
-        self.svc.config_path = str(self.cfg)
+        # a family with neither Qwen4's in-engine tower nor GLM's external encoder
+        self.svc.config_path = str(self.other)
         with self.assertRaises(ValueError):
             self.svc.load_options_apply({"vision-device": "gpu"})
         # CPU-only Qwen4 build/config
@@ -521,8 +521,8 @@ class VisionAndContext(Harness):
         self.assertIn("repeatable", str(cm.exception))
         self.assertEqual((self.spawned, self.svc._load_options_map), ([], {}))
 
-    def test_non_qwen4_model_refuses_ctx_size(self):
-        self.svc.config_path = str(self.cfg)
+    def test_unsupported_family_refuses_ctx_size(self):
+        self.svc.config_path = str(self.other)
         with self.assertRaises(ValueError) as cm:
             self.svc.load_options_apply({"ctx-size": 8192})
         self.assertIn("ctx-size", str(cm.exception))
@@ -539,13 +539,163 @@ class VisionAndContext(Harness):
         self.assertEqual(self.svc._load_options, {})
 
 
+class GlmVision(Harness):
+    def setUp(self):
+        super().setUp()
+        data = json.loads(self.cfg.read_text())
+        data["backend"] = "cuda"
+        data["vision"].update({"exe": "/b/maya-vision", "model": "/v/vocab.gguf", "gpu": False})
+        self.cfg.write_text(json.dumps(data, indent=1))
+
+    def test_gpu_device_respawns_with_resident_strict_encoder_and_cap(self):
+        before = self.cfg.read_text()
+        desired = self.svc.load_options_apply({"vision-device": "gpu", "vision-max-tokens": 2048})
+        self.assertEqual(desired, {"vision-device": "gpu", "vision-max-tokens": 2048})
+        self.assertEqual(len(self.spawned), 1)
+        vcfg = self.spawned[0][0]["vision"]
+        self.assertIs(vcfg["gpu"], True)
+        self.assertIs(vcfg["resident"], True)
+        self.assertIs(vcfg["strict"], True)
+        self.assertEqual(vcfg["max_tokens"], 2048)
+        self.assertEqual(self.cfg.read_text(), before)               # in-memory only
+
+        # once loaded with a matching encoder, the same request is a no-op
+        self.svc.vision = SV.Vision(vcfg, start=False)
+        self.svc.load_options_apply({"vision-device": "gpu", "vision-max-tokens": 2048})
+        self.assertEqual(len(self.spawned), 1)
+
+        # switching back to cpu drops the strict reservation and the GPU flag, keeping the cap
+        self.svc.load_options_apply({"vision-device": "cpu"})
+        self.assertEqual(len(self.spawned), 2)
+        vcfg = self.spawned[1][0]["vision"]
+        self.assertIs(vcfg["gpu"], False)
+        self.assertNotIn("strict", vcfg)
+        self.assertNotIn("resident", vcfg)
+        self.assertEqual(vcfg["max_tokens"], 2048)
+
+    def test_vision_false_remembers_device_and_cap_without_strict_mode(self):
+        opts = {"vision-device": "gpu", "vision-max-tokens": 1024, "vision": False}
+        self.svc.load_options_apply(opts)
+        cfg = self.spawned[-1][0]
+        self.assertNotIn("vision", cfg)
+        self.assertIs(cfg["vision_off"]["gpu"], True)
+        self.assertNotIn("strict", cfg["vision_off"])
+        self.assertEqual(cfg["vision_off"]["max_tokens"], 1024)
+        self.assertEqual(self.svc._load_options["vision-device"], "gpu")
+
+        # the same request again matches the loaded state: no second text-only reload
+        self.svc.load_options_apply(opts)
+        self.assertEqual(len(self.spawned), 1)
+
+        self.svc.load_options_apply({"vision": True})
+        vcfg = self.spawned[-1][0]["vision"]
+        self.assertIs(vcfg["gpu"], True)
+        self.assertIs(vcfg["strict"], True)
+        self.assertEqual(vcfg["max_tokens"], 1024)
+
+    def test_gpu_device_preserves_a_pinned_card(self):
+        data = json.loads(self.cfg.read_text())
+        data["vision"]["gpu"] = 1
+        self.cfg.write_text(json.dumps(data, indent=1))
+        self.svc.load_options_apply({"vision-device": "gpu"})
+        vcfg = self.spawned[-1][0]["vision"]
+        self.assertIsNot(type(vcfg["gpu"]), bool)
+        self.assertEqual(vcfg["gpu"], 1)
+        self.assertIs(vcfg["resident"], True)
+        self.assertIs(vcfg["strict"], True)
+
+    def test_glm_device_and_cap_validation_before_teardown(self):
+        old = self.svc.engine
+        # Qwen4 does not take vision-max-tokens
+        self.svc.config_path = str(qwen4_cfg(self.d / "configs"))
+        with self.assertRaises(ValueError) as cm:
+            self.svc.load_options_apply({"vision-max-tokens": 2048})
+        self.assertIn("vision-max-tokens", str(cm.exception))
+        # GLM without an encoder, or without CUDA
+        for mutate, needle in (
+                (lambda d: d.pop("vision"), "encoder"),
+                (lambda d: d.update(backend="cpu"), "CUDA")):
+            data = json.loads(self.cfg.read_text())
+            mutate(data)
+            bad = self.d / "bad.json"
+            bad.write_text(json.dumps(data))
+            self.svc.config_path = str(bad)
+            with self.subTest(needle=needle), self.assertRaises(ValueError) as cm:
+                self.svc.load_options_apply({"vision-device": "gpu"})
+            self.assertIn(needle, str(cm.exception))
+        self.assertIs(self.svc.engine, old)
+        self.assertEqual((self.spawned, self.svc._load_options_map), ([], {}))
+
+    def test_a_failed_strict_encoder_start_rolls_back_with_503(self):
+        running = self.svc.engine
+        self.spawn_error = RuntimeError("the vision encoder did not start")
+        with self.assertRaises(SV.JobError) as cm:
+            self.svc.load_options_apply({"vision-device": "gpu", "vision-max-tokens": 4096})
+        self.assertEqual(cm.exception.status, 503)
+        self.assertIs(self.svc.engine, running)
+        self.assertEqual(self.svc._load_options, {})
+
+    def test_ctx_size_respawns_with_max_context_in_memory_only(self):
+        before = self.cfg.read_text()
+        self.svc.engine.max_context = 131072
+        desired = self.svc.load_options_apply({"ctx-size": 65536})
+        self.assertEqual(desired, {"ctx-size": 65536})
+        self.assertEqual(len(self.spawned), 1)
+        self.assertEqual(M.flag(self.spawned[0][0]["args"], "--max-context"), "65536")
+        self.assertEqual(self.cfg.read_text(), before)               # in-memory only
+
+        # once loaded with that context (READY reports it), the same request is a no-op
+        self.svc.engine.max_context = 65536
+        self.svc.load_options_apply({"ctx-size": 65536})
+        self.assertEqual(len(self.spawned), 1)
+
+        # a smaller context beside resident GPU vision keeps both overrides sticky
+        self.svc.load_options_apply({"ctx-size": 32768, "vision-device": "gpu", "vision-max-tokens": 2048})
+        self.assertEqual(len(self.spawned), 2)
+        cfg = self.spawned[1][0]
+        self.assertEqual(M.flag(cfg["args"], "--max-context"), "32768")
+        self.assertIs(cfg["vision"]["strict"], True)
+
+        # omitting ctx-size leaves it unchanged while another key reloads
+        self.svc.load_options_apply({"vision-max-tokens": 1024})
+        self.assertEqual(len(self.spawned), 3)
+        cfg = self.spawned[2][0]
+        self.assertEqual(M.flag(cfg["args"], "--max-context"), "32768")
+        self.assertEqual(cfg["vision"]["max_tokens"], 1024)
+
+    def test_ctx_size_bounds_are_checked_before_teardown(self):
+        old = self.svc.engine
+        self.svc.trained_context = 1048576
+        for bad in (512, 1048577):
+            with self.subTest(bad=bad), self.assertRaises(ValueError) as cm:
+                self.svc.load_options_apply({"ctx-size": bad})
+            self.assertIn("ctx-size", str(cm.exception))
+        self.assertIs(self.svc.engine, old)
+        self.assertEqual((self.spawned, self.svc._load_options_map), ([], {}))
+
+        # the native 1M ceiling itself is accepted
+        self.svc.load_options_apply({"ctx-size": 1048576})
+        self.assertEqual(len(self.spawned), 1)
+
+    def test_a_failed_ctx_size_reload_rolls_back_with_503(self):
+        running = self.svc.engine
+        self.spawn_error = RuntimeError("too little free VRAM")
+        with self.assertRaises(SV.JobError) as cm:
+            self.svc.load_options_apply({"ctx-size": 262144, "vision-device": "gpu"})
+        self.assertEqual(cm.exception.status, 503)
+        self.assertIs(self.svc.engine, running)
+        self.assertEqual(running.restarts, 1)
+        self.assertEqual(self.svc._load_options, {})
+
+
 class Loaded(Harness):
     def test_the_loaded_state_reads_the_engine_spawn_and_the_tower(self):
         """The compare's "loaded" side: vision from the Service's encoder or the engine's own tower (INFO vision=off
         is none), HY4_PP from the environment the engine was spawned with."""
         self.assertEqual(self.svc.load_options_loaded(),
                          {"vision": False, "HY4_PP": None, "lora": None,
-                          "vision-device": "cpu", "vision-device-strict": False, "ctx-size": 32768})
+                          "vision-device": "cpu", "vision-device-strict": False, "ctx-size": 32768,
+                          "vision-max-tokens": None})
         self.svc.engine.spawn = ("maya", ["--serve"], None, None, {"HY4_PP": "1"})
         self.assertEqual(self.svc.load_options_loaded()["HY4_PP"], "1")
         self.svc.engine.info = {"vision": "hy4"}

@@ -269,6 +269,14 @@ int main() {
                "min chunks: 1000 tokens stay whole at 512, 1024 in two, 4000 in four, 8000 in three");
         expect(cut(20000, 2, 512) == 3 && cut(20000, 4, 512) == 4, "min chunks: a long read keeps its own count");
         expect(cut(1500, 4, 512) == 2 && cut(1500, 4, 256) == 4, "min chunks: as many as the minimum lets");
+        // every finished chunk reports progress, including a call's last (and only) chunk: with --prefill 16384 a
+        // prefix-cut read is a chain of one-chunk calls, which otherwise print no PP line until the whole prompt ends
+        expect(prefill_progress_due(0, 1), "progress: a one-chunk call reports when its chunk finishes");
+        expect(prefill_progress_due(0, 2) && prefill_progress_due(1, 2),
+               "progress: every chunk of a multi-chunk call reports, the last one too");
+        expect(!prefill_progress_due(-1, 1) && !prefill_progress_due(1, 1) && !prefill_progress_due(2, 2) &&
+                   !prefill_progress_due(0, 0),
+               "progress: no chunk before the first or past the last reports");
         // a boundary's gap is due once its budget is half a round
         const PrefillGaps g = prefill_gaps_parse("20");
         expect(prefill_gap_due(g, 100.0, 0.0), "gap due: no round known yet");

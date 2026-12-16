@@ -547,6 +547,9 @@ ABLATE_SUFFIX = "-refusal-direction.gguf"
 LORA_FAMILIES = ("qwen4moe",)
 QWEN4MOE_LORA_BACKENDS = ("cpu", "cuda", "hip", "intel", "sycl")
 
+# The families whose load-options accept "ctx-size" (rewritten to --max-context in memory only)
+CTX_SIZE_FAMILIES = ("qwen4moe", "glm")
+
 
 def lora_file(cfg: dict) -> Path | None:
     """The config's adapter file (cfg["lora"]["file"], else a --lora FILE in its args) when it is on disk."""

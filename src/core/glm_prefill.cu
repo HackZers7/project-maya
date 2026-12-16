@@ -1468,6 +1468,8 @@ bool Glm5Model::prefill_setup(std::string& err) {
                              "(MAYA_GLM_PREFILL_KEEP; the floor is %d, Strata's is %d)\n",
                      dev_, (long long) keep, g.n_exp_used + gf::kSpares, g.n_exp_used + gf::kSpares + 2);
     size_t avail = part_budget(dev_free, dev_total, (size_t) keep * stride_sum, stride_max).avail;
+    // ... less what a strict resident vision encoder on the first GPU keeps free (fast_setup refuses if it is short)
+    avail = glmfast::reserve_vision_resident(avail, glmfast::vision_resident_bytes(dev_));
     // ... less the prompt path's MMQ scratch pool: fast_setup sizes the expert pool without it, so the lendable the
     // chunk below is chosen against must be computed from the same number (mmq_scratch_reserve; 0 with the slab)
     avail -= std::min(avail, mmq_scratch_reserve());
@@ -5826,7 +5828,8 @@ bool Glm5Model::prefill_run(const std::vector<int32_t>& tokens, std::string& err
             pos_ = p0 + T;
             for (Glm5Model* m = split_next_.get(); m != nullptr; m = m->split_next_.get()) m->pos_ = pos_;
             ++pf_->chunks;
-            if (prefill_progress && c + 1 < nc && !prefill_progress(pos_ - pos_start, n)) {
+            if (prefill_progress && maya::core::prefill_progress_due(c, nc) &&
+                !prefill_progress(pos_ - pos_start, n)) {
                 cancelled = true;
                 break;
             }
@@ -5930,7 +5933,7 @@ bool Glm5Model::prefill_run(const std::vector<int32_t>& tokens, std::string& err
                         fail(e2);
                         return;
                     }
-                    if (prefill_progress && c + 1 < nc &&
+                    if (prefill_progress && maya::core::prefill_progress_due(c, nc) &&
                         !prefill_progress(std::min<int64_t>(n, (int64_t) (c + 1) * Tc), n)) {
                         fail("cancelled");
                         return;
@@ -6143,7 +6146,7 @@ bool Glm5Model::prefill_run_tp(const std::vector<int32_t>& tokens, std::string& 
         pos_ = p0 + T;
         for (Glm5Model* m : M) m->pos_ = pos_;
         ++pf_->chunks;
-        if (prefill_progress && c + 1 < nc && !prefill_progress(pos_ - pos_start, n)) {
+        if (prefill_progress && maya::core::prefill_progress_due(c, nc) && !prefill_progress(pos_ - pos_start, n)) {
             cancelled = true;
             break;
         }

@@ -107,4 +107,9 @@ inline int prefill_chunk_len(int64_t nn, int tmax, bool split, int64_t floor_chu
 /// The chunks a call of nn tokens in chunks of len reads (prefill_run's count)
 inline int64_t prefill_chunk_count(int64_t nn, int len) { return len > 0 && nn > 0 ? (nn + len - 1) / len : 0; }
 
+/// Whether the end of chunk c (0-based) of a call's nc chunks reports prefill progress (a PP line).  Every chunk
+/// reports, the last one included: with a large --prefill a long read is cut at the system prompt into one-chunk
+/// calls, and skipping the last chunk left the whole read with no progress line until its final token.
+inline bool prefill_progress_due(int c, int nc) { return c >= 0 && c < nc; }
+
 }  // namespace maya::core

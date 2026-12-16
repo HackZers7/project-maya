@@ -1857,19 +1857,21 @@ top-level body key, `load-options` (a JSON object). It is accepted on `POST /mod
 Maya's model API (`/api/chat`, `/api/generate`) do not take it: there the key is not read and has no effect, as before. On the
 completion routes the options apply to the model the server has loaded - no per-request model choice is added.
 
-The object's keys are a strict, closed list: `vision`, `HY4_PP`, `lora`, `vision-device` and `ctx-size`; extending
-it is an explicit code change. An unknown key is a 400. `vision` and `HY4_PP` take strictly the JSON `true` or
-`false`; `lora` takes a JSON boolean or an adapter path string (`""` unloads); `vision-device` takes `"cpu"` or
-`"gpu"`; `ctx-size` takes a positive JSON integer. A `null`, a wrong type, or `load-options` itself when it is not
-an object is a 400. Validation runs before any reload, on every route that takes the field.
+The object's keys are a strict, closed list: `vision`, `HY4_PP`, `lora`, `vision-device`, `ctx-size` and
+`vision-max-tokens`; extending it is an explicit code change. An unknown key is a 400. `vision` and `HY4_PP` take
+strictly the JSON `true` or `false`; `lora` takes a JSON boolean or an adapter path string (`""` unloads);
+`vision-device` takes `"cpu"` or `"gpu"`; `ctx-size` and `vision-max-tokens` take a positive JSON integer. A `null`,
+a wrong type, or `load-options` itself when it is not an object is a 400. Validation runs before any reload, on
+every route that takes the field.
 
 | Key | Values | Meaning |
 | --- | --- | --- |
 | `vision` | `true` / `false` | `true`: the model's vision tower must be active (the engine's own tower or the server's encoder); `false`: a text-only load |
 | `HY4_PP` | `true` / `false` | `true`: the Hy4 engine is spawned with `HY4_PP=1` (the two-GPU pipeline; where a load-time gate does not hold it still stays off with its `INFO PP: off (<reason>)` line); `false`: the engine keeps PP off |
 | `lora` (Qwen4) | `true` / `false` / `"<path>.gguf"` / `""` | `true`: keeps/loads the configured adapter; `false`: leaves the loaded slot unchanged; `""` unloads it; `"<path>.gguf"` swaps it in |
-| `vision-device` (Qwen4) | `"cpu"` / `"gpu"` | Where Qwen4's vision tower runs: `"cpu"` or `"gpu"` (strict mode, below). Separate from `vision`: `vision: false` turns vision off while remembering the chosen device |
-| `ctx-size` (Qwen4) | positive integer | Per-sequence context tokens (`--max-context`), within the same bounds as `/api/context` |
+| `vision-device` (Qwen4, GLM-5.3-Flash) | `"cpu"` / `"gpu"` | Where the vision tower runs: `"cpu"` or `"gpu"` (strict mode, below). Separate from `vision`: `vision: false` turns vision off while remembering the chosen device |
+| `ctx-size` (Qwen4, GLM-5.3-Flash) | positive integer | Per-sequence context tokens (`--max-context`), within the same bounds as `/api/context` |
+| `vision-max-tokens` (GLM-5.3-Flash) | positive integer | A picture's token cap (`maya-vision --max-tokens`), on both CPU and GPU; in GPU mode the encoder must fit with this exact cap |
 
 Both keys also reach the engine as environment variables (`HY4_VISION` and `HY4_PP`, `1`/`0`): maya-hy4 reads
 `HY4_VISION` as `--vision`'s default, and a vision the server runs itself (the mmproj encoder) flips config-side, the
@@ -1903,8 +1905,11 @@ Two requests are a 400 before any reload:
   silent text-only load.
 
 `HY4_PP` on a model that is not Hy4 is not an error: it is proxied into the engine's environment, where nothing reads
-it, so it has no effect. `vision-device` and `ctx-size` are Qwen4-only for now: on any other family they are a 400.
-`ctx-size` changes `--max-context` in memory only (unlike `/api/context`, it never writes the model's JSON config).
+it, so it has no effect. `vision-max-tokens` is GLM-5.3-Flash-only: on any other family it is a 400. `vision-device`
+and `ctx-size` are accepted on Qwen4 and GLM-5.3-Flash. `ctx-size` changes `--max-context` in memory only (unlike
+`/api/context`, it never writes the model's JSON config); on GLM-5.3-Flash it is validated against the same context
+bounds as `/api/context` (4,096 up to the GGUF's trained context), and if the requested context together with the
+resident vision reserve does not fit in VRAM, the reload fails (503) and rolls back.
 
 **Strict GPU vision (`"vision-device": "gpu"`).** Unlike a plain `--vision-gpu on` / `MAYA_Q4_VISION_GPU=on` start
 (which allocates VRAM lazily per picture and falls back to the CPU tower when free VRAM is short), asking for `"gpu"`
@@ -1920,6 +1925,23 @@ through `load-options` spawns `maya-qwen4moe` with `--vision-gpu on --vision-gpu
 
 Omitting `vision-device` leaves the model's configured `--vision-gpu` / `MAYA_Q4_VISION_GPU` in charge; `"cpu"` spawns
 with `--vision-gpu off --vision-gpu-strict off`.
+
+**GLM-5.3-Flash resident GPU vision (`"vision-device": "gpu"`).** GLM-5.3-Flash's 24-block GLM5Next tower runs in the
+external `maya-vision` process rather than inside `maya`. By default the server starts it on demand in VRAM the
+engine lends for one request and stops it afterwards; asking for `"gpu"` through `load-options` instead keeps
+`maya-vision` resident on the first GPU for the model's lifetime:
+
+- It overrides a config's `"gpu": false` (including the Docker default). A non-CUDA config or one with no `mmproj`
+  encoder is refused (400) before any reload.
+- Before reloading, the server measures the encoder's footprint on the first GPU (`maya-vision --measure`) at
+  `"vision-max-tokens"` when set, or the largest of 4096 / 2048 / 1024 image tokens within 15% of the card otherwise.
+  The engine exports `MAYA_GLM_VISION_RESIDENT_MB` so the first card's expert pool is sized without that footprint,
+  leaving the VRAM free for the encoder for the whole run (batched prefill keeps its own buffers).
+- `maya-vision` then starts on that GPU and is never stopped or reclaimed between pictures; it exits with the model.
+  If the footprint cannot be measured, the reserve does not fit, or the encoder fails to start, the reload fails
+  (503) and rolls back to the previous engine and options — never a silent move to the CPU.
+- `"vision-device": "cpu"` runs the encoder on the CPU (with no GPU visible) with the same `vision-max-tokens` cap.
+  A `"gpu": <n>` pin in the model's config still runs the encoder resident on card `n` without reserving `dev0`.
 
 **Unset `HY4_PP` means the serial loop, not PP on.** The engine enables the two-stage pipeline only when `HY4_PP` is set
 to a truthy value; with the variable absent it runs the serial loop and prints no `INFO PP:` line at all. So a

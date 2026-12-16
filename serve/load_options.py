@@ -4,12 +4,13 @@ reload - all the pure parts, no server, no engine.
 
 The field is a JSON object in the request body whose keys are a strict whitelist (KEYS): vision and HY4_PP take JSON
 booleans, lora (Qwen4's output-head adapter) takes a boolean or an adapter path string ("" unloads), vision-device
-(Qwen4's tower placement) takes "cpu" or "gpu", and ctx-size takes a positive integer token count; anything else is
+(Qwen4's tower placement, or GLM-5.3-Flash's external encoder) takes "cpu" or "gpu", and ctx-size and
+vision-max-tokens (GLM-5.3-Flash's image-token cap) take a positive integer token count; anything else is
 the request's own error, before any reload work runs.  Semantics, in short:
 
   parse(req)          the body's "load-options" as {vision: bool, HY4_PP: bool, lora: bool | str,
-                      vision-device: str, ctx-size: int} - only the keys the body carries - or None when it carries
-                      none.  A bad field raises ValueError (400).
+                      vision-device: str, ctx-size: int, vision-max-tokens: int} - only the keys the body
+                      carries - or None when it carries none.  A bad field raises ValueError (400).
   merge(stored, incoming)   the sticky desired set: the stored keys with the incoming ones over-written, as a new
                       dict (a request without the field leaves the desired state as it is; rolling back is an
                       explicit request with the opposite value).
@@ -30,7 +31,7 @@ and owns the per-model map and the reload; this is its vocabulary.
 """
 from __future__ import annotations
 
-KEYS = ("vision", "HY4_PP", "lora", "vision-device", "ctx-size")    # the strict whitelist
+KEYS = ("vision", "HY4_PP", "lora", "vision-device", "ctx-size", "vision-max-tokens")    # the strict whitelist
 HY4_FAMILY = "hy4"
 VISION_DEVICES = ("cpu", "gpu")
 
@@ -38,8 +39,9 @@ VISION_DEVICES = ("cpu", "gpu")
 def parse(req: dict | None) -> dict | None:
     """The body's "load-options": the whitelisted keys it carries - or None when the body has no such field (an
     explicit {} is a present field that asks for nothing, not None).  vision and HY4_PP are strictly JSON booleans;
-    lora is a JSON boolean or a string path ("" unloads); vision-device is "cpu" or "gpu"; ctx-size is a positive
-    JSON integer (tokens per sequence).  Anything else raises ValueError naming it (400)."""
+    lora is a JSON boolean or a string path ("" unloads); vision-device is "cpu" or "gpu"; ctx-size and
+    vision-max-tokens are positive JSON integers (tokens per sequence / per picture).  Anything else raises
+    ValueError naming it (400)."""
     if not isinstance(req, dict) or "load-options" not in req:
         return None
     opts = req["load-options"]
@@ -55,9 +57,9 @@ def parse(req: dict | None) -> dict | None:
         elif key == "vision-device":
             if not isinstance(value, str) or value not in VISION_DEVICES:
                 raise ValueError(f"load-options: vision-device: 'cpu' or 'gpu', not {value!r}")
-        elif key == "ctx-size":
+        elif key in ("ctx-size", "vision-max-tokens"):
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-                raise ValueError(f"load-options: ctx-size: a positive integer (tokens), not {value!r}")
+                raise ValueError(f"load-options: {key}: a positive integer (tokens), not {value!r}")
         elif not isinstance(value, bool):    # (strictly a JSON boolean: 1 or "true" is not one)
             raise ValueError(f"load-options: {key}: true or false, not {value!r}")
         out[key] = value
@@ -86,6 +88,8 @@ def export_env(opts: dict | None) -> dict:
         out["HY4_VISION"] = "1" if opts["vision"] else "0"
     if "vision-device" in opts:
         out["MAYA_Q4_VISION_GPU"] = "on" if opts["vision-device"] == "gpu" else "off"
+    if "vision-max-tokens" in opts:
+        out["MAYA_GLM_VISION_MAX_TOKENS"] = str(opts["vision-max-tokens"])
     return out
 
 
@@ -110,10 +114,10 @@ def needs_reload(desired: dict | None, loaded: dict | None) -> bool:
         elif key == "vision-device":
             if want != (loaded.get("vision-device") or "cpu"):
                 return True
-            if want == "gpu" and loaded.get("vision-device-strict") is not True:
+            if want == "gpu" and desired.get("vision") is not False and loaded.get("vision-device-strict") is not True:
                 return True
-        elif key == "ctx-size":
-            if loaded.get("ctx-size") is None or int(want) != int(loaded["ctx-size"]):
+        elif key in ("ctx-size", "vision-max-tokens"):
+            if loaded.get(key) is None or int(want) != int(loaded[key]):
                 return True
     return False
 

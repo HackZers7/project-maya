@@ -65,6 +65,20 @@ inline size_t expert_pool_budget(bool unified, size_t device_free, size_t ram_av
     return std::min(expert_bytes, room > reserve ? room - reserve : 0);
 }
 
+// A strict resident vision encoder on the first GPU (the server's load-options "vision-device": "gpu" sets
+// MAYA_GLM_VISION_RESIDENT_MB to the footprint it measured): its bytes stay out of the expert pool so the external
+// encoder process finds them free for the model's whole lifetime.  Only device 0 reserves; unset or <= 0 means none.
+inline size_t vision_resident_bytes(int dev) {
+    if (dev != 0) return 0;
+    const char* v = std::getenv("MAYA_GLM_VISION_RESIDENT_MB");
+    return v != nullptr && std::atoll(v) > 0 ? (size_t) std::atoll(v) << 20 : 0;
+}
+
+// The pool's budget once the resident vision encoder's footprint is set aside (0 when nothing is left or it is short).
+inline size_t reserve_vision_resident(size_t avail, size_t vision_bytes) {
+    return avail >= vision_bytes ? avail - vision_bytes : 0;
+}
+
 // The VRAM kept free beside a discrete card's expert pool: the reserve, except on a small card where the default
 // one would leave the pool short of its floor (a route's experts and the spares in every layer) - there an automatic
 // budget lowers it to what leaves exactly the floor, down to `small`.  A reserve set by hand, a fixed budget

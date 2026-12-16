@@ -2612,6 +2612,52 @@ class VisionFootprint(unittest.TestCase):
         self.assertIn("--measure", run.call_args[0][0])
 
 
+class VisionPlanResident(unittest.TestCase):
+    """GLM's strict resident GPU vision: measured on the first card, kept out of the expert pool via
+    MAYA_GLM_VISION_RESIDENT_MB, and never silently moved to the CPU."""
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        d = Path(self.tmp.name)
+        (d / "mmproj.gguf").write_bytes(b"x")
+        self.cache = d / "vision-memory.json"
+        self.cfg = {"model_name": "glm-5.3-flash", "gpu": [0, 1], "backend": "cuda",
+                    "installer": {"family": "glm"},
+                    "vision": {"exe": "maya-vision", "mmproj": str(d / "mmproj.gguf"), "gpu": True,
+                               "resident": True, "strict": True}}
+
+    def test_strict_resident_exports_the_dev0_reserve(self):
+        from unittest import mock
+        from serve.server import vision_plan
+        with mock.patch("serve.server.vision_footprint", return_value=(2048, 3 << 30)) as fp:
+            vcfg, venv, on_demand, got_fp, eenv = vision_plan(self.cfg, {}, self.cache)
+        self.assertFalse(on_demand)
+        self.assertEqual(got_fp, (2048, 3 << 30))
+        self.assertEqual(vcfg["max_tokens"], 2048)
+        self.assertEqual(venv["CUDA_VISIBLE_DEVICES"], "0")
+        self.assertEqual(eenv["MAYA_GLM_VISION_RESIDENT_MB"], str((3 << 10) + 1))
+        self.assertNotIn("MAYA_GLM_VISION_LEND_MB", eenv)
+        self.assertEqual(fp.call_args[0][3], 0)
+
+    def test_a_failed_measurement_raises_instead_of_falling_back_to_cpu(self):
+        from unittest import mock
+        from serve.server import vision_plan
+        with mock.patch("serve.server.vision_footprint", return_value=None):
+            with self.assertRaises(ValueError):
+                vision_plan(self.cfg, {}, self.cache)
+
+    def test_a_pinned_second_card_keeps_its_residency_without_a_dev0_reserve(self):
+        from serve.server import vision_plan
+        self.cfg["vision"]["gpu"] = 1
+        vcfg, venv, on_demand, fp, eenv = vision_plan(self.cfg, {}, self.cache)
+        self.assertFalse(on_demand)
+        self.assertIsNone(fp)
+        self.assertEqual(venv["CUDA_VISIBLE_DEVICES"], "1")
+        self.assertNotIn("MAYA_GLM_VISION_RESIDENT_MB", eenv)
+
+
 class VisionArgs(unittest.TestCase):
     """The encoder's command line from its config entry.  "gpu": false (the Docker deployment's CPU encoder) is a
     bool, and a bool is an int in Python: it must not read as a card number - with --gpu the encoder put the mmproj

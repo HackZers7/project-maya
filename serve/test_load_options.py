@@ -92,6 +92,18 @@ class Parse(unittest.TestCase):
                 self.assertIn("ctx-size", str(cm.exception))
                 self.assertIn(repr(value), str(cm.exception))
 
+    def test_vision_max_tokens_accepts_positive_json_integers(self):
+        for value in (1024, 2048, 4096):
+            with self.subTest(value=value):
+                self.assertEqual(LO.parse({"load-options": {"vision-max-tokens": value}}),
+                                 {"vision-max-tokens": value})
+        for value in (True, False, "2048", 2048.0, 0, -1024, None):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError) as cm:
+                    LO.parse({"load-options": {"vision-max-tokens": value}})
+                self.assertIn("vision-max-tokens", str(cm.exception))
+                self.assertIn(repr(value), str(cm.exception))
+
 
 class Merge(unittest.TestCase):
     def test_none_friendly(self):
@@ -133,6 +145,7 @@ class Export(unittest.TestCase):
         self.assertEqual(LO.export_env({"vision-device": "gpu"}), {"MAYA_Q4_VISION_GPU": "on"})
         self.assertEqual(LO.export_env({"vision-device": "cpu"}), {"MAYA_Q4_VISION_GPU": "off"})
         self.assertEqual(LO.export_env({"ctx-size": 32768}), {})
+        self.assertEqual(LO.export_env({"vision-max-tokens": 2048}), {"MAYA_GLM_VISION_MAX_TOKENS": "2048"})
 
 
 class Compare(unittest.TestCase):
@@ -180,11 +193,22 @@ class Compare(unittest.TestCase):
         self.assertFalse(LO.needs_reload({"vision-device": "gpu"},
                                          {"vision-device": "gpu", "vision-device-strict": True}))
         self.assertFalse(LO.needs_reload({"vision-device": "cpu"}, {}))
+        # with vision switched off no VRAM is reserved: repeating the pair is a no-op, but enabling it needs strict
+        self.assertFalse(LO.needs_reload({"vision": False, "vision-device": "gpu"},
+                                         {"vision": False, "vision-device": "gpu", "vision-device-strict": False}))
+        self.assertTrue(LO.needs_reload({"vision": True, "vision-device": "gpu"},
+                                        {"vision": False, "vision-device": "gpu", "vision-device-strict": False}))
 
         self.assertTrue(LO.needs_reload({"ctx-size": 32768}, {"ctx-size": 131072}))
         self.assertTrue(LO.needs_reload({"ctx-size": 32768}, {}))
         self.assertFalse(LO.needs_reload({"ctx-size": 32768}, {"ctx-size": 32768}))
         self.assertFalse(LO.needs_reload({"vision": True}, {"vision": True, "ctx-size": 32768}))
+
+    def test_vision_max_tokens_forces_reload_when_divergent(self):
+        self.assertTrue(LO.needs_reload({"vision-max-tokens": 2048}, {}))
+        self.assertTrue(LO.needs_reload({"vision-max-tokens": 2048}, {"vision-max-tokens": 4096}))
+        self.assertFalse(LO.needs_reload({"vision-max-tokens": 2048}, {"vision-max-tokens": 2048}))
+        self.assertFalse(LO.needs_reload({"vision": True}, {"vision": True, "vision-max-tokens": 4096}))
 
     def test_both_keys_no_op_and_divergence(self):
         self.assertFalse(LO.needs_reload({"vision": True, "HY4_PP": False},
@@ -197,7 +221,7 @@ class Compare(unittest.TestCase):
 
 class Family(unittest.TestCase):
     def test_constants(self):
-        self.assertEqual(LO.KEYS, ("vision", "HY4_PP", "lora", "vision-device", "ctx-size"))
+        self.assertEqual(LO.KEYS, ("vision", "HY4_PP", "lora", "vision-device", "ctx-size", "vision-max-tokens"))
         self.assertEqual(LO.HY4_FAMILY, "hy4")
 
     def test_vision_capability(self):
