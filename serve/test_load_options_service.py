@@ -521,8 +521,8 @@ class VisionAndContext(Harness):
         self.assertIn("repeatable", str(cm.exception))
         self.assertEqual((self.spawned, self.svc._load_options_map), ([], {}))
 
-    def test_non_qwen4_model_refuses_ctx_size(self):
-        self.svc.config_path = str(self.cfg)
+    def test_unsupported_family_refuses_ctx_size(self):
+        self.svc.config_path = str(self.other)
         with self.assertRaises(ValueError) as cm:
             self.svc.load_options_apply({"ctx-size": 8192})
         self.assertIn("ctx-size", str(cm.exception))
@@ -633,6 +633,58 @@ class GlmVision(Harness):
             self.svc.load_options_apply({"vision-device": "gpu", "vision-max-tokens": 4096})
         self.assertEqual(cm.exception.status, 503)
         self.assertIs(self.svc.engine, running)
+        self.assertEqual(self.svc._load_options, {})
+
+    def test_ctx_size_respawns_with_max_context_in_memory_only(self):
+        before = self.cfg.read_text()
+        self.svc.engine.max_context = 131072
+        desired = self.svc.load_options_apply({"ctx-size": 65536})
+        self.assertEqual(desired, {"ctx-size": 65536})
+        self.assertEqual(len(self.spawned), 1)
+        self.assertEqual(M.flag(self.spawned[0][0]["args"], "--max-context"), "65536")
+        self.assertEqual(self.cfg.read_text(), before)               # in-memory only
+
+        # once loaded with that context (READY reports it), the same request is a no-op
+        self.svc.engine.max_context = 65536
+        self.svc.load_options_apply({"ctx-size": 65536})
+        self.assertEqual(len(self.spawned), 1)
+
+        # a smaller context beside resident GPU vision keeps both overrides sticky
+        self.svc.load_options_apply({"ctx-size": 32768, "vision-device": "gpu", "vision-max-tokens": 2048})
+        self.assertEqual(len(self.spawned), 2)
+        cfg = self.spawned[1][0]
+        self.assertEqual(M.flag(cfg["args"], "--max-context"), "32768")
+        self.assertIs(cfg["vision"]["strict"], True)
+
+        # omitting ctx-size leaves it unchanged while another key reloads
+        self.svc.load_options_apply({"vision-max-tokens": 1024})
+        self.assertEqual(len(self.spawned), 3)
+        cfg = self.spawned[2][0]
+        self.assertEqual(M.flag(cfg["args"], "--max-context"), "32768")
+        self.assertEqual(cfg["vision"]["max_tokens"], 1024)
+
+    def test_ctx_size_bounds_are_checked_before_teardown(self):
+        old = self.svc.engine
+        self.svc.trained_context = 1048576
+        for bad in (512, 1048577):
+            with self.subTest(bad=bad), self.assertRaises(ValueError) as cm:
+                self.svc.load_options_apply({"ctx-size": bad})
+            self.assertIn("ctx-size", str(cm.exception))
+        self.assertIs(self.svc.engine, old)
+        self.assertEqual((self.spawned, self.svc._load_options_map), ([], {}))
+
+        # the native 1M ceiling itself is accepted
+        self.svc.load_options_apply({"ctx-size": 1048576})
+        self.assertEqual(len(self.spawned), 1)
+
+    def test_a_failed_ctx_size_reload_rolls_back_with_503(self):
+        running = self.svc.engine
+        self.spawn_error = RuntimeError("too little free VRAM")
+        with self.assertRaises(SV.JobError) as cm:
+            self.svc.load_options_apply({"ctx-size": 262144, "vision-device": "gpu"})
+        self.assertEqual(cm.exception.status, 503)
+        self.assertIs(self.svc.engine, running)
+        self.assertEqual(running.restarts, 1)
         self.assertEqual(self.svc._load_options, {})
 
 

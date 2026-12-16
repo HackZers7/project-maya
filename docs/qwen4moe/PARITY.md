@@ -19,7 +19,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 
 - hy4: 50 flags here, 48 in the plan.
 - distinct flags: 266 here, 264 in the plan.
-- docs/SETTINGS.md: 773 rows of its setting tables name a setting (ds4 229, hy4 127, ik2 80, ling 1, maya 233, mm3 45, shared 58); 5 more name none and are not items (`Models page: Refusal ablation`, `load-options.lora`, `vision-device (Qwen4, GLM-5.3-Flash)`, `ctx-size (Qwen4)`, `vision-max-tokens (GLM-5.3-Flash)`). 662 of the rows name an environment variable, 95 a flag (both: 3), 19 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (662).
+- docs/SETTINGS.md: 773 rows of its setting tables name a setting (ds4 229, hy4 127, ik2 80, ling 1, maya 233, mm3 45, shared 58); 5 more name none and are not items (`Models page: Refusal ablation`, `load-options.lora`, `vision-device (Qwen4, GLM-5.3-Flash)`, `ctx-size (Qwen4, GLM-5.3-Flash)`, `vision-max-tokens (GLM-5.3-Flash)`). 662 of the rows name an environment variable, 95 a flag (both: 3), 19 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (662).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 144, serve/server.py 31, serve/models.py 56.
 
 Rows: 117 (done 33, partial 23, planned 35, open 2, n/a 24).
@@ -2659,13 +2659,13 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `serve/server.py` | `Service.load_options_cfg` | `"vision-device" in opts and models.family(cfg) != "glm" [family]` | maya | local-server-features |
 | `serve/server.py` | `Service._load_options_check` | `models.family(cfg) == load_options.HY4_FAMILY [family]` | - | local-server-features |
 | `serve/server.py` | `Service._load_options_check` | `fam not in models.LORA_FAMILIES or (fam == "qwen4moe" and (cfg.get("backend") or "cuda") not in models.QWEN4MOE_LORA_BACKENDS) [family]` | qwen4moe | local-server-features |
-| `serve/server.py` | `Service._load_options_check` | `"ctx-size" in desired and models.family(cfg) != "qwen4moe" [family]` | qwen4moe | local-server-features |
-| `serve/server.py` | `Service._load_options_check` | `"vision-device" in desired and models.family(cfg) not in ("qwen4moe", "glm") [family]` | maya, qwen4moe | local-server-features |
-| `serve/server.py` | `Service._load_options_check` | `"vision-max-tokens" in desired and models.family(cfg) != "glm" [family]` | maya | local-server-features |
+| `serve/server.py` | `Service._load_options_check` | `"ctx-size" in desired and fam not in models.CTX_SIZE_FAMILIES [family]` | - | local-server-features |
+| `serve/server.py` | `Service._load_options_check` | `"vision-device" in desired and fam not in ("qwen4moe", "glm") [family]` | maya, qwen4moe | local-server-features |
+| `serve/server.py` | `Service._load_options_check` | `"vision-max-tokens" in desired and fam != "glm" [family]` | maya | local-server-features |
 | `serve/server.py` | `Service._load_options_check` | `fam == "qwen4moe" and not models.qwen4moe_pictures(cfg) [family]` | qwen4moe | local-server-features |
 | `serve/server.py` | `Service._load_options_check` | `fam == "glm" and not (cfg.get("vision") or cfg.get("vision_off") or {}).get("mmproj") [family]` | maya | local-server-features |
 | `serve/server.py` | `Service._load_options_check` | `fam == "qwen4moe" and "--repeatable" in [str(a) for a in cfg.get("args") or []] [family]` | qwen4moe | local-server-features |
-| `serve/server.py` | `Service._load_options_check` | `running and (cfg.get("installer") or {}).get("family") == "qwen4moe" [family]` | qwen4moe | local-server-features |
+| `serve/server.py` | `Service._load_options_check` | `running and fam in models.CTX_SIZE_FAMILIES [family]` | - | local-server-features |
 | `serve/server.py` | `Service._qwen4moe_guard` | `info.get("engine_kind") == "qwen4moe" [engine_kind]` | qwen4moe | server-apis |
 | `serve/server.py` | `ds4_one_gpu_switch_note` | `models.family(cfg) != "deepseek" or cfg.get("backend") != "hip" or len(gpu_list(cfg)) > 1 [family]` | ds4 | mixed-vendors |
 | `serve/server.py` | `maya_parts.make_vision` | `models.family(cfg) == "ik2" [family]` | ik2 | local-server-features |

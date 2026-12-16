@@ -1870,7 +1870,7 @@ every route that takes the field.
 | `HY4_PP` | `true` / `false` | `true`: the Hy4 engine is spawned with `HY4_PP=1` (the two-GPU pipeline; where a load-time gate does not hold it still stays off with its `INFO PP: off (<reason>)` line); `false`: the engine keeps PP off |
 | `lora` (Qwen4) | `true` / `false` / `"<path>.gguf"` / `""` | `true`: keeps/loads the configured adapter; `false`: leaves the loaded slot unchanged; `""` unloads it; `"<path>.gguf"` swaps it in |
 | `vision-device` (Qwen4, GLM-5.3-Flash) | `"cpu"` / `"gpu"` | Where the vision tower runs: `"cpu"` or `"gpu"` (strict mode, below). Separate from `vision`: `vision: false` turns vision off while remembering the chosen device |
-| `ctx-size` (Qwen4) | positive integer | Per-sequence context tokens (`--max-context`), within the same bounds as `/api/context` |
+| `ctx-size` (Qwen4, GLM-5.3-Flash) | positive integer | Per-sequence context tokens (`--max-context`), within the same bounds as `/api/context` |
 | `vision-max-tokens` (GLM-5.3-Flash) | positive integer | A picture's token cap (`maya-vision --max-tokens`), on both CPU and GPU; in GPU mode the encoder must fit with this exact cap |
 
 Both keys also reach the engine as environment variables (`HY4_VISION` and `HY4_PP`, `1`/`0`): maya-hy4 reads
@@ -1905,9 +1905,11 @@ Two requests are a 400 before any reload:
   silent text-only load.
 
 `HY4_PP` on a model that is not Hy4 is not an error: it is proxied into the engine's environment, where nothing reads
-it, so it has no effect. `ctx-size` is Qwen4-only, and `vision-max-tokens` is GLM-5.3-Flash-only: on any other family
-they are a 400. `vision-device` is accepted on Qwen4 and GLM-5.3-Flash. `ctx-size` changes `--max-context` in memory
-only (unlike `/api/context`, it never writes the model's JSON config).
+it, so it has no effect. `vision-max-tokens` is GLM-5.3-Flash-only: on any other family it is a 400. `vision-device`
+and `ctx-size` are accepted on Qwen4 and GLM-5.3-Flash. `ctx-size` changes `--max-context` in memory only (unlike
+`/api/context`, it never writes the model's JSON config); on GLM-5.3-Flash it is validated against the same context
+bounds as `/api/context` (4,096 up to the GGUF's trained context), and if the requested context together with the
+resident vision reserve does not fit in VRAM, the reload fails (503) and rolls back.
 
 **Strict GPU vision (`"vision-device": "gpu"`).** Unlike a plain `--vision-gpu on` / `MAYA_Q4_VISION_GPU=on` start
 (which allocates VRAM lazily per picture and falls back to the CPU tower when free VRAM is short), asking for `"gpu"`

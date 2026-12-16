@@ -4781,15 +4781,16 @@ class Service:
                 models.lora_resolve(self.models_root(), desired["lora"])   # (400: missing, wrong suffix, or outside)
             elif desired["lora"] is True and models.lora_file(cfg) is None and (not running or self._lora_path is None):
                 raise ValueError("load-options: lora: true, but no adapter is loaded or configured for this model")
-        if "ctx-size" in desired and models.family(cfg) != "qwen4moe":
-            raise ValueError("load-options: ctx-size: only Qwen4 (qwen4moe) models support this option")
-        if "vision-device" in desired and models.family(cfg) not in ("qwen4moe", "glm"):
+        fam = models.family(cfg)
+        if "ctx-size" in desired and fam not in models.CTX_SIZE_FAMILIES:
+            raise ValueError("load-options: ctx-size: only Qwen4 (qwen4moe) and GLM-5.3-Flash (glm) models support "
+                             "this option")
+        if "vision-device" in desired and fam not in ("qwen4moe", "glm"):
             raise ValueError("load-options: vision-device: only Qwen4 (qwen4moe) and GLM (glm) models support this "
                              "option")
-        if "vision-max-tokens" in desired and models.family(cfg) != "glm":
+        if "vision-max-tokens" in desired and fam != "glm":
             raise ValueError("load-options: vision-max-tokens: only GLM-5.3-Flash (glm) models support this option")
         if desired.get("vision-device") == "gpu" and desired.get("vision", True) is not False:
-            fam = models.family(cfg)
             if fam == "qwen4moe" and not models.qwen4moe_pictures(cfg):
                 raise ValueError("load-options: vision-device: gpu needs a Qwen4 config with an mmproj projector")
             if fam == "glm" and not (cfg.get("vision") or cfg.get("vision_off") or {}).get("mmproj"):
@@ -4802,7 +4803,7 @@ class Service:
                                  "config")
         if "ctx-size" in desired:
             want = int(desired["ctx-size"])
-            if running and (cfg.get("installer") or {}).get("family") == "qwen4moe":
+            if running and fam in models.CTX_SIZE_FAMILIES:
                 trained = self.trained_context
                 if trained is None:
                     trained = models.trained_context_of(cfg)

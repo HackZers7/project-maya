@@ -323,6 +323,32 @@ class GlmVisionOptions(Endpoints):
                 self.assertIn("vision-max-tokens", json.dumps(b))
         self.assertEqual(self.spawned, [])
 
+    def test_ctx_size_applies_on_chat_completions_and_models_load(self):
+        s, b = self.req("POST", "/v1/chat/completions",
+                        {"messages": self.MESSAGES,
+                         "load-options": {"vision-device": "gpu", "ctx-size": 65536}})
+        self.assertEqual(s, 200, b)
+        cfg = self.spawned[-1][0]
+        self.assertEqual(cfg["args"][cfg["args"].index("--max-context") + 1], "65536")
+        self.assertIs(cfg["vision"]["strict"], True)
+        self.assertEqual(self.svc._load_options, {"vision-device": "gpu", "ctx-size": 65536})
+
+        self.engine.max_context = 65536
+        s, b = self.req("POST", "/models/load", {"load-options": {"ctx-size": 131072}})
+        self.assertEqual((s, b["status"]["value"]), (200, "loaded"), b)
+        cfg = self.spawned[-1][0]
+        self.assertEqual(cfg["args"][cfg["args"].index("--max-context") + 1], "131072")
+        self.assertIs(cfg["vision"]["gpu"], True)          # the remembered GPU device stays sticky
+
+    def test_ctx_size_out_of_bounds_is_400_over_http(self):
+        for bad in ({"ctx-size": 512}, {"ctx-size": 2097152}):
+            with self.subTest(bad=bad):
+                s, b = self.req("POST", "/v1/chat/completions",
+                                {"messages": self.MESSAGES, "load-options": bad})
+                self.assertEqual(s, 400, b)
+                self.assertIn("ctx-size", json.dumps(b))
+        self.assertEqual(self.spawned, [])
+
 
 class LoraCompletions(Endpoints):
     """Qwen4's `lora` request field and `load-options.lora` over HTTP, without a respawn."""

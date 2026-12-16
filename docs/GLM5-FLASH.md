@@ -607,3 +607,8 @@ A request can instead keep the encoder resident on the GPU for the model's lifet
   or the encoder fails to start, the reload fails (503) and rolls back — never a silent CPU fallback.
 - `"vision-device": "cpu"` runs the encoder on the CPU with the same `"vision-max-tokens"` cap.
   Both keys are sticky in memory per model and die with the server (see `docs/SETTINGS.md`).
+- `"ctx-size": <tokens>` sets the engine's `--max-context` in memory only (4,096 up to the GGUF's
+  trained context, the same bounds as `/api/context`), alongside vision or on its own. A larger
+  context takes more KV/prefill VRAM out of the expert-pool budget; if the context and the resident
+  vision reserve do not fit together, the reload fails (503) and rolls back rather than shrinking
+  the context or dropping vision to the CPU.
