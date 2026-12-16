@@ -1468,6 +1468,8 @@ bool Glm5Model::prefill_setup(std::string& err) {
                              "(MAYA_GLM_PREFILL_KEEP; the floor is %d, Strata's is %d)\n",
                      dev_, (long long) keep, g.n_exp_used + gf::kSpares, g.n_exp_used + gf::kSpares + 2);
     size_t avail = part_budget(dev_free, dev_total, (size_t) keep * stride_sum, stride_max).avail;
+    // ... less what a strict resident vision encoder on the first GPU keeps free (fast_setup refuses if it is short)
+    avail = glmfast::reserve_vision_resident(avail, glmfast::vision_resident_bytes(dev_));
     // ... less the prompt path's MMQ scratch pool: fast_setup sizes the expert pool without it, so the lendable the
     // chunk below is chosen against must be computed from the same number (mmq_scratch_reserve; 0 with the slab)
     avail -= std::min(avail, mmq_scratch_reserve());

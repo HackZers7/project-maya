@@ -2450,6 +2450,7 @@ class Vision:
         if cfg.get("no_flash_attn"):   # GLM-5.3's encoder on a GPU: full-precision attention (cosine 0.9997 vs 0.999)
             args.append("--no-flash-attn")
         self.args, self.log, self.env = args, log, env
+        self.cfg = dict(cfg)
         self.dir = picture_dir("maya-vision-")
         self.proc = None
         self.lend = self.reclaim = None   # on demand: callables (the engine's VLEND / VRECLAIM), wired by main()
@@ -2749,7 +2750,20 @@ def vision_plan(cfg: dict, env: dict, cache_file: Path):
                  and cfg.get("backend") != "metal"
                  and (vdev is None or vdev == (gpu_list(cfg) or [None])[0]))
     engine_env, fp = env, None
-    if on_demand:
+    if vcfg and vcfg.get("strict"):
+        # GLM's load-options "vision-device": "gpu": keep the encoder resident on the engine's first card, with its
+        # measured footprint left free of the expert pool (MAYA_GLM_VISION_RESIDENT_MB).  No measurement or a pinned
+        # card that is the engine's own first card failing to fit is a hard error, never a silent move to the CPU.
+        first = (gpu_list(cfg) or [None])[0]
+        if vis is None or cfg.get("backend") not in (None, "cuda"):
+            raise ValueError("vision: the GPU encoder needs a CUDA GPU")
+        if vdev is None or vdev == first:
+            fp = vision_footprint(vcfg, venv, cache_file, vis)
+            if fp is None:
+                raise ValueError(f"vision: the GPU encoder could not be measured on GPU {vis}")
+            vcfg = dict(vcfg, max_tokens=fp[0])
+            engine_env = dict(env, MAYA_GLM_VISION_RESIDENT_MB=str((fp[1] >> 20) + 1))
+    elif on_demand:
         fp = vision_footprint(vcfg, venv, cache_file, (gpu_list(cfg) or [0])[0])
         if fp is None:
             vcfg, on_demand = dict(vcfg, gpu=False), False
@@ -4673,12 +4687,30 @@ class Service:
         env = load_options.export_env(opts)
         if env:
             out["env"] = {**(out.get("env") or {}), **env}
+        if models.family(cfg) == "glm" and ("vision-device" in opts or "vision-max-tokens" in opts):
+            gpu = opts.get("vision-device") == "gpu"
+            strict = gpu and opts.get("vision", True) is not False
+            for key in ("vision", "vision_off"):
+                if out.get(key):
+                    vc = dict(out[key])
+                    if "vision-device" in opts:
+                        pinned = type(vc.get("gpu")) is int and vc["gpu"] >= 0
+                        vc["gpu"] = vc["gpu"] if gpu and pinned else gpu
+                        if strict:
+                            vc["resident"] = vc["strict"] = True
+                        else:
+                            vc.pop("strict", None)
+                    if "vision-max-tokens" in opts:
+                        vc["max_tokens"] = int(opts["vision-max-tokens"])
+                    out[key] = vc
+            if "vision-device" in opts:
+                out["env"] = {**(out.get("env") or {}), "MAYA_GLM_VISION_STRICT": "1" if gpu else "0"}
         if "vision" in opts:
             out = models.apply(out, {"images": bool(opts["vision"])})
         if "ctx-size" in opts:
             args = models.set_flag(list(out.get("args") or []), "--max-context", int(opts["ctx-size"]))
             out["args"] = models.drop_flag(args, "--ctx")
-        if "vision-device" in opts:
+        if "vision-device" in opts and models.family(cfg) != "glm":
             gpu = opts["vision-device"] == "gpu"
             strict = gpu and opts.get("vision", True) is not False
             args = models.set_flag(list(out.get("args") or []), "--vision-gpu", "on" if gpu else "off")
@@ -4704,6 +4736,14 @@ class Service:
         args = list(spawn[1]) if isinstance(spawn, tuple) and len(spawn) > 1 else []
         env = spawn[4] if isinstance(spawn, tuple) and len(spawn) > 4 else None
         device = info.get("vision_on")
+        vcfg = getattr(self.vision, "cfg", None)
+        if isinstance(vcfg, dict):
+            device = "gpu" if vcfg.get("gpu") else "cpu"
+            strict = bool(vcfg.get("strict"))
+            vmax = vcfg.get("max_tokens")
+        else:
+            strict = None
+            vmax = (env or {}).get("MAYA_GLM_VISION_MAX_TOKENS")
         if device not in ("gpu", "cpu"):
             flag_v = models.flag(args, "--vision-gpu")
             if flag_v not in ("on", "off"):
@@ -4715,8 +4755,10 @@ class Service:
                 "HY4_PP": (env or {}).get("HY4_PP"),
                 "lora": str(self._lora_path) if self._lora_path else None,
                 "vision-device": device,
-                "vision-device-strict": models.flag(args, "--vision-gpu-strict") == "on",
-                "ctx-size": int(ctx) if ctx else None}
+                "vision-device-strict": (models.flag(args, "--vision-gpu-strict") == "on" or
+                                         (env or {}).get("MAYA_GLM_VISION_STRICT") == "1") if strict is None else strict,
+                "ctx-size": int(ctx) if ctx else None,
+                "vision-max-tokens": int(vmax) if vmax else None}
 
     def _load_options_check(self, cfg: dict, desired: dict, tower: bool = False, running: bool = True):
         """The request's own errors, before anything is torn down: an impossible pair on an hy4 model (vision and
@@ -4739,16 +4781,23 @@ class Service:
                 models.lora_resolve(self.models_root(), desired["lora"])   # (400: missing, wrong suffix, or outside)
             elif desired["lora"] is True and models.lora_file(cfg) is None and (not running or self._lora_path is None):
                 raise ValueError("load-options: lora: true, but no adapter is loaded or configured for this model")
-        for key in ("vision-device", "ctx-size"):
-            if key in desired and models.family(cfg) != "qwen4moe":
-                raise ValueError(f"load-options: {key}: only Qwen4 (qwen4moe) models support this option")
+        if "ctx-size" in desired and models.family(cfg) != "qwen4moe":
+            raise ValueError("load-options: ctx-size: only Qwen4 (qwen4moe) models support this option")
+        if "vision-device" in desired and models.family(cfg) not in ("qwen4moe", "glm"):
+            raise ValueError("load-options: vision-device: only Qwen4 (qwen4moe) and GLM (glm) models support this "
+                             "option")
+        if "vision-max-tokens" in desired and models.family(cfg) != "glm":
+            raise ValueError("load-options: vision-max-tokens: only GLM-5.3-Flash (glm) models support this option")
         if desired.get("vision-device") == "gpu" and desired.get("vision", True) is not False:
-            if not models.qwen4moe_pictures(cfg):
+            fam = models.family(cfg)
+            if fam == "qwen4moe" and not models.qwen4moe_pictures(cfg):
                 raise ValueError("load-options: vision-device: gpu needs a Qwen4 config with an mmproj projector")
+            if fam == "glm" and not (cfg.get("vision") or cfg.get("vision_off") or {}).get("mmproj"):
+                raise ValueError("load-options: vision-device: gpu needs a GLM config with an mmproj vision encoder")
             if (cfg.get("backend") or "cuda") != "cuda":
                 raise ValueError("load-options: vision-device: gpu needs the CUDA backend (this config's backend "
                                  f"is {cfg.get('backend') or 'cpu'})")
-            if "--repeatable" in [str(a) for a in cfg.get("args") or []]:
+            if fam == "qwen4moe" and "--repeatable" in [str(a) for a in cfg.get("args") or []]:
                 raise ValueError("load-options: vision-device: gpu cannot be combined with --repeatable in this "
                                  "config")
         if "ctx-size" in desired:

@@ -2457,6 +2457,7 @@
     "setting:*_GLM_ABLATE",
     "setting:vision",
     "branch:serve/server.py:Service.remodel",
+    "branch:serve/server.py:Service.load_options_cfg",
     "branch:serve/server.py:Service._load_options_check",
     "branch:serve/server.py:maya_parts.make_vision"
    ],

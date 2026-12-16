@@ -19,7 +19,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import model_api, server as SV  # noqa: E402
 from serve.test_load_options_service import SpawnEngine, qwen4_cfg  # noqa: E402
-from serve.test_models import Served, hy4_cfg  # noqa: E402
+from serve.test_models import Served, glm_cfg, hy4_cfg  # noqa: E402
 
 
 class Endpoints(Served):
@@ -286,6 +286,41 @@ class Qwen4VisionAndContext(Endpoints):
                                 {"messages": self.MESSAGES, "load-options": bad})
                 self.assertEqual(s, 400, b)
                 self.assertIn("load-options", json.dumps(b))
+        self.assertEqual(self.spawned, [])
+
+
+class GlmVisionOptions(Endpoints):
+    MESSAGES = [{"role": "user", "content": "hi"}]
+
+    def setUp(self):
+        super().setUp()
+        self.gcfg = glm_cfg(self.d / "configs", models_dir=str(self.d / "models"))
+        data = json.loads(self.gcfg.read_text())
+        data["backend"] = "cuda"
+        data["vision"].update({"exe": "/b/maya-vision", "model": "/v/vocab.gguf", "gpu": False})
+        self.gcfg.write_text(json.dumps(data, indent=1))
+        self.svc.config_path = str(self.gcfg)
+
+    def test_chat_completions_applies_resident_gpu_vision_and_cap(self):
+        s, b = self.req("POST", "/v1/chat/completions",
+                        {"messages": self.MESSAGES,
+                         "load-options": {"vision-device": "gpu", "vision-max-tokens": 2048}})
+        self.assertEqual(s, 200, b)
+        vcfg = self.spawned[-1][0]["vision"]
+        self.assertIs(vcfg["gpu"], True)
+        self.assertIs(vcfg["resident"], True)
+        self.assertIs(vcfg["strict"], True)
+        self.assertEqual(vcfg["max_tokens"], 2048)
+        self.assertEqual(self.svc._load_options,
+                         {"vision-device": "gpu", "vision-max-tokens": 2048})
+
+    def test_bad_vision_max_tokens_is_400_over_http(self):
+        for bad in ({"vision-max-tokens": 0}, {"vision-max-tokens": True}, {"vision-max-tokens": "2048"}):
+            with self.subTest(bad=bad):
+                s, b = self.req("POST", "/v1/chat/completions",
+                                {"messages": self.MESSAGES, "load-options": bad})
+                self.assertEqual(s, 400, b)
+                self.assertIn("vision-max-tokens", json.dumps(b))
         self.assertEqual(self.spawned, [])
 
 

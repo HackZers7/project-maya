@@ -172,6 +172,37 @@ int main() {
         assert(complete_pool_on());
         set(nullptr);
     }
+    // A strict resident vision encoder (MAYA_GLM_VISION_RESIDENT_MB): only the first card reserves its footprint out
+    // of the expert pool's budget; a reserve larger than the budget leaves nothing rather than wrapping.
+    {
+        using maya::core::glmfast::reserve_vision_resident;
+        using maya::core::glmfast::vision_resident_bytes;
+        const auto set = [](const char* v) {
+#if defined(_WIN32)
+            _putenv_s("MAYA_GLM_VISION_RESIDENT_MB", v ? v : "");
+#else
+            if (v) setenv("MAYA_GLM_VISION_RESIDENT_MB", v, 1); else unsetenv("MAYA_GLM_VISION_RESIDENT_MB");
+#endif
+        };
+        set(nullptr);
+        assert(vision_resident_bytes(0) == 0);
+        set("3073");
+        assert(vision_resident_bytes(0) == 3073 * M);
+        assert(vision_resident_bytes(1) == 0);
+        assert(reserve_vision_resident(10 * G, 3073 * M) == 10 * G - 3073 * M);
+        assert(reserve_vision_resident(3073 * M, 3073 * M) == 0);
+        assert(reserve_vision_resident(10 * G, 10 * G) == 0);
+        assert(reserve_vision_resident(1024 * M, 3073 * M) == 0);
+        assert(reserve_vision_resident(10 * G, 0) == 10 * G);
+        // the complete pool is sized after the resident encoder's footprint is set aside
+        assert(complete_pool_slots(reserve_vision_resident(158 * G, 10 * G), 308 * M, 288, 3, 18) == 309);
+        assert(complete_pool_slots(reserve_vision_resident(158 * G, 130 * G), 308 * M, 288, 3, 18) == 0);
+        set("0");
+        assert(vision_resident_bytes(0) == 0);
+        set("-4");
+        assert(vision_resident_bytes(0) == 0);
+        set(nullptr);
+    }
     // The pool's reserve: 700 MiB, except where it leaves the pool short of its floor (here 2 GiB) - an automatic budget
     // then lowers it to leave exactly the floor, never below 300 MiB; one set by hand or a fixed budget keeps it
     using maya::core::glmfast::pool_reserve;

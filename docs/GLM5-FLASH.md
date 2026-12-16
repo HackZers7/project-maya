@@ -581,3 +581,29 @@ Keep the verified runner math (mHC/KDA/DSA/hc kernels) and teach it to serve the
 The full production-driver graph path (captured graphs, the server, the glm5-next WeightTable
 in layout.cpp) stays a later milestone; the layout tables are qwen4exp-specific down to the
 tensor names.
+
+## 10. Serving pictures: resident GPU vision (`load-options`)
+
+GLM-5.3-Flash's 24-block GLM5Next tower runs in the external `maya-vision` process (`tools/vision/`,
+llama.cpp `mtmd` plus the `glm5next` patch). By default the server starts it on demand in VRAM the
+engine lends from its first card's expert-pool tail (`MAYA_GLM_VISION_LEND_MB`, `VLEND` / `VRECLAIM`)
+and stops it once the request's pictures are encoded.
+
+A request can instead keep the encoder resident on the GPU for the model's lifetime:
+
+```json
+{
+  "model": "glm-5.3-flash",
+  "messages": [{"role": "user", "content": [{"type": "text", "text": "What is in this picture?"}, {"type": "image_url", "image_url": {"url": "..."}}]}],
+  "load-options": {"vision": true, "vision-device": "gpu", "vision-max-tokens": 4096}
+}
+```
+
+- `"vision-device": "gpu"` measures `maya-vision`'s footprint on the first GPU (`--measure`) at
+  `"vision-max-tokens"` (or the largest of 4096 / 2048 / 1024 within 15% of the card when unset),
+  exports `MAYA_GLM_VISION_RESIDENT_MB` so the engine's first-card expert pool is sized without that
+  footprint, and keeps `maya-vision` running there until the model is unloaded or swapped.
+- It overrides a config's `"gpu": false` (including the Docker default). If the reserve does not fit
+  or the encoder fails to start, the reload fails (503) and rolls back — never a silent CPU fallback.
+- `"vision-device": "cpu"` runs the encoder on the CPU with the same `"vision-max-tokens"` cap.
+  Both keys are sticky in memory per model and die with the server (see `docs/SETTINGS.md`).
