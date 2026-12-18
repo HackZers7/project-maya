@@ -33,9 +33,13 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace nc {
+
+// The ordered (input offset, pixel digest) pairs of the pictures a prompt was read with.
+using picture_signature = std::vector<std::pair<int64_t, uint64_t>>;
 
 struct convo_options {
     int      points_max    = 8;           // restore points of the live conversation (0: none)
@@ -76,10 +80,13 @@ class convo {
     // Before ids are read: brings the live sequence to the longest usable prefix of ids shorter than them (taking a
     // kept conversation back, setting the live one aside), takes the len - 1 point when the live state ends right
     // there, and plans the points to take while ids[reused..] is read (snap_at, room made for them). Returns reused.
+    // A live or kept conversation is only reused when its picture signature (pics, the ordered (offset, pixel digest)
+    // pairs it was read with) is a prefix of this prompt's; when this prompt adds a picture, reuse stops strictly
+    // before that picture's input offset. An incompatible candidate is skipped without hiding compatible kept ones.
     // cold: reuse is off for this request (a cold measurement): nothing is restored and 0 is returned, while the
     // live conversation is still set aside (when keep is on, or pinned) and the prompt's points are planned as usual.
     int64_t prepare(const std::vector<int32_t> & ids, const convo_marks & m, std::vector<int64_t> & snap_at,
-                    bool cold = false);
+                    bool cold = false, const picture_signature & pics = {});
     // After the append of ids[from..]: n_done of them were read; the points it took.
     void read(const std::vector<int32_t> & ids, int64_t from, int64_t n_done, const std::vector<restore_point> & rps);
     // One written token was appended (the decode loop); takes the written_every point.

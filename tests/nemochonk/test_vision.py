@@ -262,12 +262,101 @@ def check_image_prefix(engine, gguf, mmproj, backend, parallel, prompt, single, 
         request(prompt, single)
         assert request(extended, changed)[1] == 0
         assert request(extended, single)[1] == 0
-        # The second picture now overlaps identical placeholder IDs cached as ordinary text.
-        assert request(extended, pair)[1] == 0
+        # The second picture's placeholder IDs were cached as ordinary text: reuse must
+        # never extend to or past the new picture's offset.
+        assert request(extended, pair)[1] <= len(prefix)
         assert request(extended, None)[1] == 0
+        # When the client drops part of the reply, the new picture starts inside the cached
+        # text: token matching stops at the latest restore point strictly before the picture.
+        request(prompt, single)
+        short_pair = single.with_name("short-pair.mmi1")
+        write_mmi1(short_pair, [(2, rgb1), (len(prompt) + 1, rgb2)])
+        assert 0 < request(short, single)[1] <= len(prompt)
+        warm, reused = request(short, short_pair)
+        assert 0 < reused <= len(prompt) + 1, (backend, parallel, reused)
+        assert request(short, short_pair, cold=True) == (warm, 0)
         proc.stdin.write("QUIT\n")
         proc.stdin.flush()
         assert proc.wait(timeout=30) == 0
+
+
+def check_kept_picture_slots(engine, gguf, mmproj, backend, prompt, single, rgb1, rgb2, span2):
+    """A -> B -> A with kept slots: a kept chat with pictures resumes for text and for an appended picture."""
+    import os
+    with tempfile.TemporaryDirectory(prefix="nc-vis-slots-", ignore_cleanup_errors=True) as sd:
+        slot_file = pathlib.Path(sd) / "slots.ncslots"
+        env = dict(os.environ)
+        env.update({
+            "MAYA_Q4_SLOT_KEEP": "1",
+            "MAYA_Q4_SLOT_CAP": "4",
+            "MAYA_Q4_SLOT_MIN": "1",
+            "MAYA_Q4_SLOT_FILE": str(slot_file),
+        })
+        cmd = [engine, "--serve", "--model", str(gguf), "--mmproj", str(mmproj), "--backend", backend,
+               "--kv", "f32", "--max-context", "128", "--drafting", "off"]
+        if backend != "cpu":
+            cmd += ["--gpus", "0"]
+        prompt_b = [20, 21, 4, 22, 23, 24, 25, 26]
+
+        def request(proc, ids, pictures):
+            op = "GENI" if pictures else "GEN"
+            image = f"{pictures} " if pictures else ""
+            proc.stdin.write(f"{op} 4 temperature=0 {image}{','.join(map(str, ids))}\n")
+            proc.stdin.flush()
+            tokens = []
+            for line in proc.stdout:
+                fields = line.split()
+                assert not line.startswith(("ERR ", "REFUSED ")), line
+                if line.startswith("T "):
+                    tokens.append(int(fields[-1]))
+                if line.startswith("DONE "):
+                    assert len(tokens) == 4, line
+                    return tokens, int(fields[-3])
+            raise AssertionError("engine ended before DONE")
+
+        def session(fn):
+            with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True, env=env) as proc:
+                assert any(line.startswith("READY ") for line in proc.stdout)
+                out = fn(proc)
+                proc.stdin.write("QUIT\n")
+                proc.stdin.flush()
+                assert proc.wait(timeout=30) == 0
+                return out
+
+        def first_run(proc):
+            reply_a, reused = request(proc, prompt, single)
+            assert reused == 0
+            reply_b, reused = request(proc, prompt_b, None)
+            assert reused == 0
+            prefix = prompt + reply_a + [5, 6]
+            next_a = prefix + [4]
+            _, reused = request(proc, next_a, single)
+            # The last generated token is appended on the next turn, so A1's state holds len(prompt) + 3.
+            assert reused == len(prompt) + 3, (backend, "A2 text", reused)
+            request(proc, prompt_b + reply_b + [5], None)
+            extended = prefix + span2 + [4]
+            pair = single.with_name("kept-pair.mmi1")
+            write_mmi1(pair, [(2, rgb1), (len(prefix), rgb2)])
+            _, reused = request(proc, extended, pair)
+            assert reused == len(prefix), (backend, "A3 pic2 from kept", reused)
+            return prefix, extended
+
+        prefix, extended = session(first_run)
+        assert slot_file.exists()
+
+        def after_restart(proc):
+            pair = single.with_name("kept-pair.mmi1")
+            # The live A3 conversation was written to .ncslots with both of its pictures.
+            _, reused = request(proc, extended + [5], pair)
+            assert reused >= len(extended) - 1, (backend, "restart A3", reused)
+            # Changed pixels on the earlier picture still refuse the restored state.
+            changed = single.with_name("kept-changed.mmi1")
+            write_mmi1(changed, [(2, 255 - rgb1), (len(prefix), rgb2)])
+            assert request(proc, extended + [6], changed)[1] == 0
+
+        session(after_restart)
+        print(f"[{backend}] kept-slot picture reuse: PASS")
 
 
 def main() -> int:
@@ -364,6 +453,7 @@ def main() -> int:
 
             for parallel in (1, 2):
                 check_image_prefix(a.engine, gguf, mmproj, be, parallel, prompt1, mmi1_single, rgb1, rgb2, span2)
+            check_kept_picture_slots(a.engine, gguf, mmproj, be, prompt1, mmi1_single, rgb1, rgb2, span2)
 
     print("ALL VISION TESTS PASS")
     return 0

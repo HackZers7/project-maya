@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -94,10 +95,10 @@ std::vector<int32_t> decode_from_row(nc::backend & be, int32_t seq, std::vector<
 
 // Drives nc::convo through one prompt + greedy decode of n_new tokens.
 std::vector<int32_t> convo_turn(nc::backend & be, nc::convo & cv, const std::vector<int32_t> & ids, int n_new,
-                                int64_t * reused_out = nullptr) {
+                                int64_t * reused_out = nullptr, const nc::picture_signature & pics = {}) {
     nc::append_options ao;
     ao.logits = nc::logits_mode::last;
-    const int64_t reused = cv.prepare(ids, nc::convo_marks{}, ao.snap_at);
+    const int64_t reused = cv.prepare(ids, nc::convo_marks{}, ao.snap_at, false, pics);
     if (reused_out) { *reused_out = reused; }
     check(reused >= 0 && reused < (int64_t) ids.size(), "convo_turn: reused prefix is shorter than the prompt");
     const int32_t seq = cv.seq();
@@ -430,6 +431,8 @@ nc::convo_options slot_opts(const std::filesystem::path & file) {
     return o;
 }
 
+void test_convo_picture_slots(nc::backend & be, const std::filesystem::path & tmp, const std::string & label);
+
 void test_convo_slots(nc::model & m, nc::backend & be, const std::filesystem::path & tmp,
                       const std::string & label) {
     if (!be.state_io()) { return; }
@@ -536,6 +539,123 @@ void test_convo_slots(nc::model & m, nc::backend & be, const std::filesystem::pa
         }
         be.clear_steer(nc::steer_kind::ablation);
         check(!std::filesystem::exists(steer_file), label + ": steered conversation not written to file");
+    }
+
+    test_convo_picture_slots(be, tmp, label);
+}
+
+// Picture signatures travel with the live and every kept conversation (layout v2 of .ncslots).
+void test_convo_picture_slots(nc::backend & be, const std::filesystem::path & tmp, const std::string & label) {
+    if (!be.state_io()) { return; }
+    const auto o = slot_opts(tmp / (label + "-pics.ncslots"));
+    const std::vector<int32_t> prompt_a = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    const std::vector<int32_t> prompt_b = {20, 21, 4, 22, 23, 24, 25, 26, 27, 28, 29, 30};
+    const nc::picture_signature pics_a  = {{2, 111}};
+    const nc::picture_signature pics_a2 = {{2, 111}, {17, 222}};  // after prompt_a (12) + 4 written + 1
+    const nc::picture_signature pics_bad = {{2, 999}};
+
+    std::vector<int32_t> a1;
+    // A (with picture 1) -> B (text) -> A text follow-up -> B -> A + picture 2, all through kept slots.
+    {
+        nc::convo cv(be, o, nullptr);
+        int64_t reused = -1;
+        a1 = convo_turn(be, cv, prompt_a, 4, &reused, pics_a);
+        check(reused == 0, label + ": pic turn A1 reads from 0");
+        convo_turn(be, cv, prompt_b, 4, &reused, {});
+        check(reused == 0 && cv.kept() == 1, label + ": pic turn B sets A aside");
+
+        const std::vector<int32_t> next_a = cat(cat(prompt_a, a1), {13, 14, 15});
+        convo_turn(be, cv, next_a, 4, &reused, pics_a);
+        check(reused == (int64_t) (prompt_a.size() + a1.size()),
+              label + ": pic A2 text follow-up reuses kept A (got " + std::to_string(reused) + ")");
+
+        convo_turn(be, cv, cat(prompt_b, {13, 14}), 2, &reused, {});
+        const std::vector<int32_t> next_a2 = cat(next_a, {15, 16});
+        convo_turn(be, cv, next_a2, 2, &reused, pics_a2);
+        check(reused >= 8 && reused <= 17,
+              label + ": pic A3 with appended picture 2 reuses kept A before the new picture (got " +
+                  std::to_string(reused) + ")");
+
+        cv.save();
+    }
+    {
+        nc::convo cv(be, o, nullptr);
+        cv.load();
+        int64_t reused = -1;
+        const std::vector<int32_t> next_a2 = cat(cat(cat(prompt_a, a1), {13, 14, 15}), {15, 16, 17});
+        convo_turn(be, cv, next_a2, 2, &reused, pics_a2);
+        check(reused >= (int64_t) (prompt_a.size() + a1.size()),
+              label + ": .ncslots v2 reload reuses picture conversation (got " + std::to_string(reused) + ")");
+        const nc::picture_signature bad_a2 = {{2, 999}, {17, 222}};
+        convo_turn(be, cv, cat(cat(prompt_a, a1), {13, 14, 15, 16}), 1, &reused, bad_a2);
+        check(reused == 0, label + ": changed pixels after .ncslots reload read from 0");
+    }
+
+    // A client that dropped part of the reply puts the new picture inside the cached text: reuse stops
+    // strictly before the new picture's placeholder tokens, even when they were cached as ordinary text.
+    {
+        nc::convo cv(be, o, nullptr);
+        int64_t reused = -1;
+        convo_turn(be, cv, prompt_a, 4, &reused, pics_a);
+        const std::vector<int32_t> short_ids = cat(cat(prompt_a, {5}), {10, 10, 13, 4});
+        convo_turn(be, cv, short_ids, 4, &reused, pics_a);  // placeholder tokens read as plain text
+        const nc::picture_signature early_pic = {{2, 111}, {(int64_t) prompt_a.size() + 1, 222}};
+        convo_turn(be, cv, short_ids, 4, &reused, early_pic);
+        check(reused > 0 && reused <= (int64_t) prompt_a.size() + 1,
+              label + ": new picture inside cached text caps reuse before its offset (got " +
+                  std::to_string(reused) + ")");
+    }
+
+    // An incompatible live candidate does not poison a compatible kept candidate, and vice versa.
+    {
+        nc::convo cv(be, o, nullptr);
+        int64_t reused = -1;
+        convo_turn(be, cv, prompt_a, 4, &reused, pics_a);
+        convo_turn(be, cv, prompt_b, 2, &reused, {});            // A (pic 1) kept
+        convo_turn(be, cv, prompt_a, 2, &reused, pics_bad);      // live now has incompatible pixels
+        const std::vector<int32_t> next_a = cat(cat(prompt_a, a1), {13, 14});
+        convo_turn(be, cv, next_a, 2, &reused, pics_a);
+        check(reused == (int64_t) (prompt_a.size() + a1.size()),
+              label + ": incompatible live skipped in favour of compatible kept A (got " + std::to_string(reused) + ")");
+
+        nc::convo cv2(be, o, nullptr);
+        convo_turn(be, cv2, prompt_a, 2, &reused, pics_bad);
+        const std::vector<int32_t> b1 = convo_turn(be, cv2, prompt_b, 2, &reused, pics_a);  // bad kept, live has pic 1
+        const std::vector<int32_t> next_b = cat(cat(prompt_b, b1), {13, 14});
+        convo_turn(be, cv2, next_b, 2, &reused, pics_a);
+        check(reused == (int64_t) (prompt_b.size() + b1.size()),
+              label + ": incompatible kept skipped in favour of compatible live (got " + std::to_string(reused) + ")");
+
+        convo_turn(be, cv2, cat(prompt_b, {13}), 1, &reused, {});
+        check(reused == 0, label + ": removing an earlier picture reads from 0");
+    }
+
+    // An older v1 .ncslots file (without picture signatures) is skipped with a clear log line, never misread.
+    {
+        const std::filesystem::path v1_file = tmp / (label + "-v1.ncslots");
+        std::vector<uint8_t> head = {'Q', '4', 'C', 'V'};
+        const auto o1 = slot_opts(v1_file);
+        auto put32 = [](std::vector<uint8_t> & b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) { b.push_back((uint8_t) (v >> (8 * i))); }
+        };
+        put32(head, 1);
+        put32(head, (uint32_t) o1.key.size());
+        head.insert(head.end(), o1.key.begin(), o1.key.end());
+        put32(head, 0);  // 0 records
+        put32(head, nc::crc32_of(head.data(), head.size()));
+        {
+            std::ofstream f(v1_file, std::ios::binary | std::ios::trunc);
+            f.write((const char *) head.data(), (std::streamsize) head.size());
+        }
+        std::vector<std::string> logs;
+        nc::convo cv(be, o1, [&](const std::string & s) { logs.push_back(s); });
+        cv.load();
+        check(cv.kept() == 0, label + ": v1 .ncslots file loads no conversations");
+        bool mentioned = false;
+        for (const std::string & s : logs) {
+            mentioned = mentioned || s.find("version 1") != std::string::npos;
+        }
+        check(mentioned, label + ": v1 .ncslots skip is logged clearly");
     }
 }
 

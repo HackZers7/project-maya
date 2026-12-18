@@ -1,6 +1,7 @@
 // Project Maya - qwen4moe
 //
-// The conversation state of the protocol loop: see nc_convo.h. The file layout is docs/qwen4moe/STATE.md section 4.
+// The conversation state of the protocol loop: see nc_convo.h. The file layout is docs/qwen4moe/STATE.md section 4
+// (version 2 adds each conversation's picture signature to its record).
 
 #include "nc_convo.h"
 
@@ -32,7 +33,7 @@ double mib(uint64_t b) {
 }
 
 const char     FILE_MAGIC[4] = {'Q', '4', 'C', 'V'};
-const uint32_t FILE_VERSION  = 1;
+const uint32_t FILE_VERSION  = 2;  // version 2 adds each conversation's picture signature
 
 // --- little-endian bytes ---------------------------------------------------------------------------------------
 void put_u8(std::vector<uint8_t> & o, uint8_t v) {
@@ -140,11 +141,12 @@ struct convo::impl {
         std::vector<uint8_t> bytes;
     };
     struct kept_conv {
-        std::vector<int32_t>    hist;
-        std::vector<uint8_t>    state;
-        std::vector<kept_point> pts;
-        uint64_t                used   = 0;
-        bool                    pinned = false;
+        std::vector<int32_t>      hist;
+        std::vector<uint8_t>      state;
+        std::vector<kept_point>   pts;
+        picture_signature         pics;
+        uint64_t                  used   = 0;
+        bool                      pinned = false;
 
         uint64_t bytes() const {
             uint64_t b = state.size() + hist.size() * sizeof(int32_t);
@@ -163,6 +165,7 @@ struct convo::impl {
 
     int32_t              seq = -1;
     std::vector<int32_t> live;
+    picture_signature    live_pics;  // the pictures the live sequence was read with
     std::vector<point>   pts;
     uint64_t             pts_bytes = 0;
     uint64_t             tick      = 0;
@@ -336,6 +339,44 @@ struct convo::impl {
         return 0;
     }
 
+    // Whether a candidate read with sig_cand may serve a prompt carrying sig_req: every picture the candidate
+    // read must still be there, with the same pixels at the same input offset. *first_new: the input offset of
+    // the first picture the candidate has not read (when sig_req is longer).
+    static bool pics_compatible(const picture_signature & sig_cand, const picture_signature & sig_req,
+                                int64_t & first_new) {
+        first_new = INT64_MAX;
+        if (sig_cand.size() > sig_req.size() || !std::equal(sig_cand.begin(), sig_cand.end(), sig_req.begin())) {
+            return false;
+        }
+        if (sig_cand.size() < sig_req.size()) {
+            first_new = sig_req[sig_cand.size()].first;
+        }
+        return true;
+    }
+
+    // reach() bounded by the pictures: an incompatible candidate reaches 0, and when the prompt adds a picture,
+    // reuse stops strictly before that picture's first input (its placeholder tokens may have been read as text).
+    int64_t reach_pics(const std::vector<int32_t> & hist, const std::vector<int64_t> & positions,
+                       const picture_signature & sig_cand, const std::vector<int32_t> & ids,
+                       const picture_signature & sig_req, int64_t * at_point) {
+        int64_t first_new = 0;
+        if (!pics_compatible(sig_cand, sig_req, first_new)) {
+            *at_point = -1;
+            return 0;
+        }
+        const int64_t r = reach(hist, positions, ids, at_point);
+        if (r <= first_new) {
+            return r;
+        }
+        *at_point = -1;
+        for (int64_t p : positions) {
+            if (p <= first_new && p < (int64_t) ids.size() && p > *at_point) {
+                *at_point = p;
+            }
+        }
+        return *at_point >= 0 ? *at_point : 0;
+    }
+
     std::vector<int64_t> live_positions() const {
         std::vector<int64_t> v;
         for (const point & p : pts) {
@@ -408,6 +449,7 @@ struct convo::impl {
         kept_conv c;
         try {
             c.hist = live;
+            c.pics = live_pics;
             be.seq_write(seq, c.state);
             for (const point & p : pts) {
                 kept_point k;
@@ -434,6 +476,7 @@ struct convo::impl {
             free_all_points();
             be.seq_clear(seq);
             live.clear();
+            live_pics.clear();
             pinned = false;
         }
     }
@@ -447,7 +490,8 @@ struct convo::impl {
             if (be.seq_len(seq) != (int64_t) c.hist.size()) {
                 throw error(fmt("it holds %lld inputs, its history %zu", (long long) be.seq_len(seq), c.hist.size()));
             }
-            live = c.hist;
+            live      = c.hist;
+            live_pics = std::move(c.pics);
             for (const kept_point & k : c.pts) {
                 const restore_point rp = be.rp_read(k.bytes.data(), k.bytes.size());
                 if (rp.pos > (int64_t) live.size()) {
@@ -459,6 +503,7 @@ struct convo::impl {
         } catch (...) {
             free_all_points();
             live.clear();
+            live_pics.clear();
             try {
                 be.seq_clear(seq);
             } catch (...) {
@@ -472,7 +517,7 @@ struct convo::impl {
 
     // --- the prompt path ---------------------------------------------------------------------------------------
     int64_t prepare(const std::vector<int32_t> & ids, const convo_marks & mk, std::vector<int64_t> & snap_at,
-                    bool cold) {
+                    bool cold, const picture_signature & pics) {
         snap_at.clear();
         plan_roots.clear();
         plan_prot.clear();
@@ -484,7 +529,7 @@ struct convo::impl {
         const int64_t n = (int64_t) ids.size();
 
         int64_t at_live = -1;
-        int64_t r_live  = cold ? 0 : reach(live, live_positions(), ids, &at_live);
+        int64_t r_live  = cold ? 0 : reach_pics(live, live_positions(), live_pics, ids, pics, &at_live);
 
         // a kept conversation that goes further (never for a cold request: every prompt is read from token 0)
         size_t  best   = SIZE_MAX;
@@ -492,7 +537,7 @@ struct convo::impl {
         if (io && !cold) {
             for (size_t i = 0; i < kept.size(); ++i) {
                 int64_t       at = -1;
-                const int64_t r  = reach(kept[i].hist, kept_positions(kept[i]), ids, &at);
+                const int64_t r  = reach_pics(kept[i].hist, kept_positions(kept[i]), kept[i].pics, ids, pics, &at);
                 if (r > r_best || (r == r_best && best != SIZE_MAX && r > 0 && kept[i].used > kept[best].used)) {
                     best   = i;
                     r_best = r;
@@ -510,6 +555,7 @@ struct convo::impl {
                 free_all_points();
                 be.seq_clear(seq);
                 live.clear();
+                live_pics.clear();
                 pinned = false;
             }
             try {
@@ -517,7 +563,7 @@ struct convo::impl {
             } catch (const std::exception & e) {
                 say(std::string("maya-nemochonk: slots: a kept conversation was refused (read from 0): ") + e.what());
             }
-            r_live = reach(live, live_positions(), ids, &at_live);
+            r_live = reach_pics(live, live_positions(), live_pics, ids, pics, &at_live);
             kept_limit(SIZE_MAX);  // (the file's reading may have kept more)
         } else {
             int64_t root_at = 0;
@@ -532,7 +578,7 @@ struct convo::impl {
                 (pinned || ((int64_t) live.size() - r_live >= o.keep_min && o.keep_max > 0))) {
                 set_aside(r_live == 0);  // a copy, unless nothing of it is reused
                 pinned = false;          // (the copy holds the pin)
-                r_live = reach(live, live_positions(), ids, &at_live);
+                r_live = reach_pics(live, live_positions(), live_pics, ids, pics, &at_live);
             }
         }
 
@@ -550,6 +596,7 @@ struct convo::impl {
         } else if (r_live == 0 && !live.empty()) {
             be.seq_clear(seq);
             live.clear();
+            live_pics.clear();
             free_all_points();
         } else if (live.empty()) {
             free_all_points();
@@ -565,6 +612,7 @@ struct convo::impl {
             take_here(false, true);
         }
         plan(ids, mk, reused, snap_at);
+        live_pics = pics;
         return reused;
     }
 
@@ -672,6 +720,7 @@ struct convo::impl {
 
     void drop() {
         live.clear();
+        live_pics.clear();
         pinned = false;
         free_all_points();
         if (seq >= 0) {
@@ -704,6 +753,11 @@ struct convo::impl {
             put_u8(body, k.root ? 1 : 0);
             put_bytes(body, k.bytes);
         }
+        put_u32(body, (uint32_t) c.pics.size());
+        for (const auto & pic : c.pics) {
+            put_u64(body, (uint64_t) pic.first);
+            put_u64(body, pic.second);
+        }
     }
 
     void save() {
@@ -719,6 +773,7 @@ struct convo::impl {
             kept_conv c;
             try {
                 c.hist = live;
+                c.pics = live_pics;
                 be.seq_write(seq, c.state);
                 for (const point & p : pts) {
                     kept_point k;
@@ -839,15 +894,21 @@ struct convo::impl {
             if (std::memcmp(magic, FILE_MAGIC, 4) != 0) {
                 throw error("not a kept conversations' file");
             }
-            if (r.u32() != FILE_VERSION) {
-                throw error("another version of the layout");
-            }
+            const uint32_t ver = r.u32();
             const uint32_t kl  = r.u32();
             const uint8_t * kp = r.take(kl);
             n_rec              = r.u32();
             const size_t   hn  = (size_t) (r.p - buf.data());
             if (r.u32() != crc32_of(buf.data(), hn)) {
                 throw error("its header is damaged");
+            }
+            if (ver == 1) {
+                say("maya-nemochonk: slots: " + o.file +
+                    " is an older layout (version 1, without picture signatures): its conversations are not read");
+                return;
+            }
+            if (ver != FILE_VERSION) {
+                throw error("another version of the layout");
             }
             if (std::string((const char *) kp, kl) != o.key) {
                 throw error("another model's, engine's or settings'");
@@ -904,6 +965,20 @@ struct convo::impl {
                         throw error("a restore point past its conversation");
                     }
                     c.pts.push_back(std::move(kp));
+                }
+                const uint32_t npics = q.u32();
+                if (npics > (uint32_t) std::min<uint64_t>(nh, q.left / 16)) {
+                    throw error("too many pictures");
+                }
+                int64_t prev_off = -1;
+                for (uint32_t k = 0; k < npics; ++k) {
+                    const int64_t  off = (int64_t) q.u64();
+                    const uint64_t dig = q.u64();
+                    if (off < 0 || off >= (int64_t) nh || off <= prev_off) {
+                        throw error("a picture at a wrong offset");
+                    }
+                    c.pics.emplace_back(off, dig);
+                    prev_off = off;
                 }
                 if (q.left != 0) {
                     throw error("bytes past its end");
@@ -962,8 +1037,8 @@ int32_t convo::seq() {
 }
 
 int64_t convo::prepare(const std::vector<int32_t> & ids, const convo_marks & m, std::vector<int64_t> & snap_at,
-                       bool cold) {
-    return p_->prepare(ids, m, snap_at, cold);
+                       bool cold, const picture_signature & pics) {
+    return p_->prepare(ids, m, snap_at, cold, pics);
 }
 
 void convo::read(const std::vector<int32_t> & ids, int64_t from, int64_t n_done,
