@@ -3,9 +3,9 @@
 download is done here, at image build time, through Maya's own functions - so a start finds
 every stamp in place and does nothing but write the pack and the configuration.
 
-    python3 docker/build.py [--stage {all,env,engine,vision,hy4,qwen4}]
+    python3 docker/build.py [--stage {all,env,engine,vision,hy4,qwen4,nemochonk}]
 
-    all (default)   env -> engine -> vision -> hy4 -> qwen4, in order
+    all (default)   env -> engine -> vision -> hy4 -> qwen4 -> nemochonk, in order
     env             Maya's Python environment (.venv: pip's PY_PACKAGES) and llama.cpp's
                     source, fetched at the commit setup.py pins
     engine          the GLM engine (`maya`, target maya: GLM-5.3-Flash, GLM-5.3 and
@@ -19,6 +19,9 @@ every stamp in place and does nothing but write the pack and the configuration.
     qwen4           the Qwen4-35B-A3B engine (`maya-qwen4moe`) beside the others: the same build
                     folder and stamp keep every target, so only its own sources compile
                     here; a start finds it built
+    nemochonk       the Mistral 5 Nano / NemoChonk engine (`maya-nemochonk`) beside the others:
+                    the same build folder and stamp keep every target, so only its own sources
+                    compile here; a start finds it built
 
 The script is self-contained about the environment: run with a plain python3 it creates
 ROOT/.venv first (pip's packages and the imports below need it), installs Maya's packages
@@ -140,8 +143,17 @@ def stage_qwen4() -> int:
     return _compile_engine("maya-qwen4moe", maya.QWEN4_EXE, "maya-qwen4moe")
 
 
+def stage_nemochonk() -> int:
+    """The Mistral 5 Nano / NemoChonk engine (`maya-nemochonk`) beside the others: the same build
+    folder and stamp keep every target, so only its own sources compile here - a start finds it
+    built instead of compiling maya-nemochonk at every container recreation."""
+    import maya           # noqa: PLC0415  the built engine's path
+
+    return _compile_engine("maya-nemochonk", maya.NEMOCHONK_EXE, "maya-nemochonk")
+
+
 STAGES = {"env": stage_env, "engine": stage_engine, "vision": stage_vision, "hy4": stage_hy4,
-          "qwen4": stage_qwen4}
+          "qwen4": stage_qwen4, "nemochonk": stage_nemochonk}
 
 
 def ensure_venv(rest: list[str]) -> int:
@@ -156,19 +168,19 @@ def ensure_venv(rest: list[str]) -> int:
         os.execv(str(venv_python()), [str(venv_python()), __file__, *rest])
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Maya's image build setup: the .venv, llama.cpp's source, "
-                                             "the engines (maya, maya-hy4, maya-qwen4moe) and the vision encoder, "
-                                             "compiled at image build time")
+                                             "the engines (maya, maya-hy4, maya-qwen4moe, maya-nemochonk) and "
+                                             "the vision encoder, compiled at image build time")
     ap.add_argument("--stage", choices=["all", *STAGES], default="all",
-                    help="env (the .venv and llama.cpp), engine, vision, hy4 or qwen4; all runs them in order")
-    args, rest = ap.parse_known_args()
+                    help="env (the .venv and llama.cpp), engine, vision, hy4, qwen4 or nemochonk; all runs them in order")
+    args, rest = ap.parse_known_args(argv)
 
     if not in_venv():
         # creates the venv when missing, then execv's into it - this call never returns
         ensure_venv(rest)
 
-    stages = ["env", "engine", "vision", "hy4", "qwen4"] if args.stage == "all" else [args.stage]
+    stages = ["env", "engine", "vision", "hy4", "qwen4", "nemochonk"] if args.stage == "all" else [args.stage]
     for stage in stages:
         rc = STAGES[stage]()
         if rc != 0:

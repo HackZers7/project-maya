@@ -15,8 +15,9 @@ load balancer drives them. Loading a different installed model than the running 
 switches the server to it (a 503 + Retry-After answers while it restarts into that model).
 
 MAYA_MODEL is the model the server starts with and the bare /models/load (no name) loads:
-"glm-5.3-flash" (GLM's Maya-M quant), "hy4-flash" (Tencent's Hy4-Flash, AngelSlim's Q4_K_M) or
-"qwen4-35b-a3b" (Qwen4-35B-A3B, unsloth's UD-Q6_K_XL). Only one model runs at a time; switching
+"glm-5.3-flash" (GLM's Maya-M quant), "hy4-flash" (Tencent's Hy4-Flash, AngelSlim's Q4_K_M),
+"qwen4-35b-a3b" (Qwen4-35B-A3B, unsloth's UD-Q6_K_XL) or "nemochonk-maya-l" (Mistral 5 Nano,
+peasantsmith's lossless Maya-L quant). Only one model runs at a time; switching
 no longer needs a container recreate - /models/load with the other model's name does it.
 All models' configurations are kept in /state and refreshed from MAYA_* at every start,
 so a runtime switch always lands on a current configuration.
@@ -126,7 +127,20 @@ DEFAULTS = {
                                            # sharper one) or "BF16"; MAYA_VISION=no still reads text only
     "MAYA_QWEN4_IMAGE_MAX_TOKENS": "8192", # the picture pixel budget's upper end (--image-max-tokens): one
                                            # token is 32 x 32 = 1024 pixels, so 8192 is ~8.4 MP (a 4K screenshot)
-    "MAYA_MODEL": "glm-5.3-flash",         # the default model: "glm-5.3-flash", "hy4-flash" or "qwen4-35b-a3b"
+    "MAYA_NC_GPUS": "0,1",                 # the GPUs maya-nemochonk (Mistral 5 Nano Maya-L) splits layers across
+    "MAYA_NC_CONTEXT": "32768",            # the context in tokens (f16 KV takes ~2.8 GiB at 256K, ~5.6 GiB at 512K)
+    "MAYA_NC_KV": "f16",                   # the KV cache format: "f16" (the engine's default) or "q8"; kept in VRAM
+                                           # on each GPU for its own layers (this engine ignores KV streaming)
+    "MAYA_NC_DRAFT": "mtp",                # "mtp": the model's built-in MTP block (the default); "auto": the engine's
+                                           # adaptive pick; "off": plain decoding (no DFlash2 drafter in this set)
+    "MAYA_NC_ABLATE": "off",               # "on": the refusal direction the setup downloaded into the model tree's
+                                           # refusal-directions/ folder projects for every request; "off": stock
+    "MAYA_NC_RAM_GB": "",                  # GiB of pinned RAM for offloaded experts (--ram-gb): "" / "auto" leaves the
+                                           # engine's own sizing; 0 forces the SSD tier, a number pins the cap
+    "MAYA_NC_VISION_CPU": "yes",           # "yes": run the BF16 vision tower on CPU (--vision-cpu, MAYA_VISION_THREADS
+                                           # threads) so it never competes for the GPUs' VRAM; "no": on demand on GPU
+    "MAYA_MODEL": "glm-5.3-flash",         # the default model: "glm-5.3-flash", "hy4-flash", "qwen4-35b-a3b" or
+                                           # "nemochonk-maya-l"
     "MAYA_MODELS_DIRS": "/models",         # the mounted models root: lets runtime LoRA paths reach adapters placed
                                            # beside the model trees (<models>/<owner>/<repo>/...), not only inside one
 }
@@ -155,6 +169,14 @@ def set_flag(args: list[str], flag: str, value=None) -> list[str]:
             i += 1
     if value is not None:
         out += [flag, str(value)]
+    return out
+
+
+def set_switch(args: list[str], flag: str, on: bool) -> list[str]:
+    """Set or remove a valueless boolean switch in the engine's args (e.g. maya-nemochonk's --vision-cpu)."""
+    out = [a for a in args if a != flag]
+    if on:
+        out.append(flag)
     return out
 
 
@@ -479,6 +501,142 @@ def manage_qwen4(cfg: str) -> None:
         json.dump(c, f, indent=1)
 
 
+def manage_nemochonk(cfg: str) -> None:
+    """Mistral 5 Nano / NemoChonk-Nano-95B-A7B-Preview (peasantsmith's lossless Maya-L quant):
+    configuration managed at every start, like GLM's, Hy4's and Qwen4's. The engine is
+    maya-nemochonk (built into the image by the nemochonk build stage); the GGUF shards and the
+    BF16 vision projector are read in place from the mounted model tree, and the setup extracts
+    the Tekken tokenizer and chat template into <tree>/maya-nemochonk/tokenizer. The kept config's
+    file name is the name the model management API shows and accepts (maya-<name>.json -> "<name>"),
+    so a load or a switch names the model "nemochonk-maya-l".
+
+    The knobs' refresh below mirrors what the setup writes: the cards, the context, the KV format
+    (kept in VRAM - this engine takes and ignores --kv-streaming/--kv-resident, so neither is written
+    here), the built-in MTP drafting ("mtp", "auto" or "off"), optional CPU threads, prompt chunk and
+    pinned-RAM cap, the vision tower on CPU (--vision-cpu) and the refusal direction (off by default
+    in the image, pinned on or off by MAYA_NC_ABLATE like MAYA_QWEN4_ABLATE)."""
+    nc_root = "/models/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF"
+    quant = "Maya-L"    # the quant folder of the GGUF tree that runs (the one on this machine)
+    quant_dir = os.path.join(nc_root, quant)
+    if not os.path.isdir(quant_dir):
+        if env["MAYA_MODEL"] == "nemochonk-maya-l":
+            sys.exit(f"[entrypoint] MAYA_MODEL=nemochonk-maya-l, but {quant_dir} does not exist - the Maya-L "
+                     "set must be there: the two MXFP4 GGUF shards, and vision/mmproj-...-BF16.gguf at the tree's root")
+        say(f"[entrypoint] note: {quant_dir} does not exist - the NemoChonk configuration is not managed;"
+            "\n[entrypoint]       a /models/load naming nemochonk-maya-l will fail until the set is mounted")
+        return
+
+    draft = env["MAYA_NC_DRAFT"].strip().lower()
+    if draft not in ("auto", "mtp", "off"):
+        sys.exit(f"[entrypoint] MAYA_NC_DRAFT={env['MAYA_NC_DRAFT']} does not apply to NemoChonk's Maya-L set "
+                 "(no DFlash2 drafter in the set): use mtp, auto or off")
+
+    if os.path.isfile(cfg):
+        # the kept configuration embeds its quant (the --model shard path), so a pinned-quant switch
+        # moves a config naming another folder aside (outside the model API's maya-*.json glob)
+        try:
+            with open(cfg) as f:
+                kept = json.load(f)
+            kept_args = [str(x) for x in (kept.get("args") or [])]
+            kept_model = kept_args[kept_args.index("--model") + 1] if "--model" in kept_args[:-1] else ""
+            kept_quant = str((kept.get("installer") or {}).get("quant") or "old")
+        except (OSError, ValueError, json.JSONDecodeError):
+            kept_model, kept_quant = "", "old"
+        if not str(kept_model).startswith(quant_dir + os.sep):
+            aside = os.path.join(STATE, f"maya-nemochonk-{kept_quant.lower()}.json.bak")
+            os.replace(cfg, aside)
+            say(f"[entrypoint] the kept NemoChonk configuration is {kept_quant}'s, not {quant}'s: aside as {aside};")
+            say("[entrypoint]              the setup below rewrites it for the pinned quant")
+
+    direction_dir = os.path.join(nc_root, "refusal-directions")
+    direction_gguf = os.path.join(direction_dir, "NemoChonk-Nano-95B-A7B-Preview-refusal-direction.gguf")
+    direction_bin = os.path.join(direction_dir, "NemoChonk-Nano-95B-A7B-Preview-refusal-direction.bin")
+    ablate = env["MAYA_NC_ABLATE"].strip().lower() in ("on", "yes", "1", "true")
+    # the Hub stores the direction as .bin (the same GGUF bytes): reuse a hand-downloaded copy so the
+    # first setup and the ablation check below also work without a network fetch
+    if ablate and not os.path.isfile(direction_gguf) and os.path.isfile(direction_bin):
+        shutil.copy(direction_bin, direction_gguf)
+
+    if not os.path.isfile(cfg):
+        say(f"[entrypoint] no NemoChonk configuration in {STATE}: writing it (the maya-nemochonk engine is in the\n"
+            "[entrypoint] image; the GGUF files are read in place, nothing is converted or packed)")
+        # --models-dir "$NC_ROOT": what the setup downloads (the refusal direction) lands in the
+        # mounted GGUF tree, not the container. --kv is not a CLI flag of the setup: the engine's
+        # default is f16 and the refresh below pins MAYA_NC_KV into the written config.
+        setup_args = ["--model", "nemochonk-maya-l",
+                      "--model-dir", nc_root,
+                      "--models-dir", nc_root,
+                      "--gpus", env["MAYA_NC_GPUS"],
+                      "--context", env["MAYA_NC_CONTEXT"],
+                      "--drafting", draft,
+                      "--ablation", "on" if ablate else "off",
+                      "--host", "0.0.0.0",
+                      "--port", env["MAYA_PORT"]]
+        if env["MAYA_VISION"] != "yes":
+            setup_args.append("--no-vision")
+        run_setup(setup_args)
+        written = os.path.join(ROOT, "maya-nemochonk-maya-l.json")
+        if not os.path.isfile(written):
+            sys.exit(f"[entrypoint] the setup finished without {written} - its output above says why")
+        shutil.copy(written, cfg)
+        say(f"[entrypoint] configuration kept in {cfg}")
+
+    with open(cfg) as f:
+        c = json.load(f)
+    c["idle_unload_s"] = int(env["MAYA_IDLE_UNLOAD_S"] or 0)
+    gpus = [int(g) for g in env["MAYA_NC_GPUS"].split(",") if g.strip()]
+    c["gpu"] = gpus
+    args = [str(x) for x in (c.get("args") or [])]
+    args = set_flag(args, "--max-context", int(env["MAYA_NC_CONTEXT"]))
+    kv = env["MAYA_NC_KV"].strip().lower()
+    args = set_flag(args, "--kv", "q8" if kv in ("q8", "q8_0", "int8") else "f16")
+    args = set_flag(args, "--drafting", draft)
+    args = set_flag(args, "--gpus", ",".join(str(g) for g in gpus)) if len(gpus) > 1 else set_flag(args, "--gpus")
+    ram_gb = env["MAYA_NC_RAM_GB"].strip()
+    if ram_gb and ram_gb.lower() not in ("auto", "off"):
+        args = set_flag(args, "--ram-gb", int(ram_gb))
+    else:
+        args = set_flag(args, "--ram-gb")
+
+    # pictures: the shared MAYA_VISION switch turns the BF16 projector on and off; MAYA_NC_VISION_CPU
+    # ("yes" by default) keeps the on-demand encoder on the CPU with MAYA_VISION_THREADS threads
+    mmproj = os.path.join(nc_root, "vision", "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf")
+    if env["MAYA_VISION"] == "yes":
+        if os.path.isfile(mmproj):
+            args = set_flag(args, "--mmproj", mmproj)
+        else:
+            args = set_flag(args, "--mmproj")
+            say("[entrypoint] note: MAYA_VISION=yes, but the mmproj file is missing from the model tree"
+                "\n[entrypoint]       - the model reads text only")
+    else:
+        args = set_flag(args, "--mmproj")
+    vcpu = env["MAYA_NC_VISION_CPU"].strip().lower() in ("yes", "on", "1", "true")
+    args = set_switch(args, "--vision-cpu", vcpu)
+    args = set_flag(args, "--vision-threads", int(env["MAYA_VISION_THREADS"]) if vcpu else None)
+
+    # the refusal direction, pinned like Qwen4's MAYA_QWEN4_ABLATE: "on" makes it the page default, so
+    # every request that leaves `ablate` out projects it (a request's ablate: false still answers stock)
+    for k in ("--ablate", "--ablate-default"):
+        args = set_flag(args, k)
+    c.pop("ablate", None)
+    a = env["MAYA_NC_ABLATE"].strip()
+    if a and a.lower() not in ("off", "no", "0", "false"):
+        vec = a
+        if a.lower() in ("on", "yes", "1", "true"):
+            vec = direction_gguf
+        if not os.path.isfile(vec):
+            sys.exit(f"entrypoint: MAYA_NC_ABLATE={a}: {vec} is not there - the setup downloads the "
+                     "direction into the model tree, or set MAYA_NC_ABLATE=off; the engine would "
+                     "run the stock model silently")
+        args = set_flag(args, "--ablate", vec)
+        args = set_flag(args, "--ablate-default", "off")
+        c["ablate"] = {"file": vec, "model": "NemoChonk-Nano-95B-A7B-Preview", "default": True}
+        say(f"[entrypoint] NemoChonk ablation on: {vec}")
+    c["args"] = args
+    with open(cfg, "w") as f:
+        json.dump(c, f, indent=1)
+
+
 def manage_glm(cfg: str) -> None:
     """GLM-5.3-Flash (the default): configuration managed at every start. The kept config's
     file name is the name the model management API shows and accepts (serve/model_api.py:
@@ -496,9 +654,9 @@ def manage_glm(cfg: str) -> None:
                 pass
             sys.exit(f"[entrypoint] MAYA_MODEL=glm-5.3-flash, but {quant_dir} does not exist;"
                      f" the folders of the GGUF tree: {listing or 'unreadable'}")
-        if env["MAYA_MODEL"] not in ("hy4-flash", "qwen4-35b-a3b"):
-            sys.exit(f"[entrypoint] MAYA_MODEL={env['MAYA_MODEL']} is neither glm-5.3-flash, hy4-flash nor "
-                     f"qwen4-35b-a3b, and {quant_dir} does not exist")
+        if env["MAYA_MODEL"] not in ("hy4-flash", "qwen4-35b-a3b", "nemochonk-maya-l"):
+            sys.exit(f"[entrypoint] MAYA_MODEL={env['MAYA_MODEL']} is neither glm-5.3-flash, hy4-flash, "
+                     f"qwen4-35b-a3b nor nemochonk-maya-l, and {quant_dir} does not exist")
         say(f"[entrypoint] note: {quant_dir} does not exist - the GLM configuration is not managed;"
             "\n[entrypoint]       a /models/load naming glm-5.3-flash will fail until it is mounted")
         return
@@ -662,9 +820,11 @@ def main() -> int:
     glm_cfg = os.path.join(STATE, "maya-glm-5.3-flash.json")
     hy4_cfg = os.path.join(STATE, "maya-hy4-flash.json")
     q4_cfg = os.path.join(STATE, "maya-qwen4-35b-a3b.json")
+    nc_cfg = os.path.join(STATE, "maya-nemochonk-maya-l.json")
     manage_hy4(hy4_cfg)
     manage_glm(glm_cfg)
     manage_qwen4(q4_cfg)
+    manage_nemochonk(nc_cfg)
 
     # the config the server starts with: MAYA_MODEL is the default model. START_ARGS: the
     # default model's own extra start flags
@@ -672,6 +832,8 @@ def main() -> int:
         cfg, start_args = hy4_cfg, []          # maya-hy4 serves one request at a time
     elif env["MAYA_MODEL"] == "qwen4-35b-a3b":
         cfg, start_args = q4_cfg, []           # maya-qwen4moe takes its concurrency in the config's args
+    elif env["MAYA_MODEL"] == "nemochonk-maya-l":
+        cfg, start_args = nc_cfg, []           # maya-nemochonk serves one answer at a time
     else:
         cfg, start_args = glm_cfg, ["--parallel", env["MAYA_PARALLEL"]]
     return start_server(cfg, start_args)

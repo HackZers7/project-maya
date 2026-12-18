@@ -7,12 +7,13 @@
 # written into .maya-image-ref (by build.sh before the build, or by the source stage from the checkout's HEAD) and
 # is logged by every start - the answer to "which version runs here?". Everything a start would otherwise compile
 # or download is built INTO the image here: Maya's Python environment (.venv), llama.cpp's source, the engines
-# (maya, maya-hy4) and the vision encoder - all through Maya's own functions (docker/build.py), so a container
-# start finds every stamp in place and compiles nothing. The pack beside the model files is the only thing a first
-# start still builds (it indexes the 90 GB of GGUF files, which are mounted, not baked). What a start on OTHER GPUs
-# than CUDA_ARCHS does: recompile into the container - hence the devel base stays in the image, not a slim runtime
-# one. The container start itself is docker/start.py: the two models' configurations kept in /state and refreshed
-# from MAYA_* at every start, the server (with MAYA_START_UNLOADED=1, no model loaded) in a session of its own.
+# (maya, maya-hy4, maya-qwen4moe, maya-nemochonk) and the vision encoder - all through Maya's own functions
+# (docker/build.py), so a container start finds every stamp in place and compiles nothing. Any pack beside the
+# model files is the only thing a first start still builds (it indexes the mounted GGUF files, which are not
+# baked; NemoChonk reads its GGUFs in place). What a start on OTHER GPUs than CUDA_ARCHS does: recompile into
+# the container - hence the devel base stays in the image, not a slim runtime one. The container start itself
+# is docker/start.py: the models' configurations kept in /state and refreshed from MAYA_* at every start, the
+# server (with MAYA_START_UNLOADED=1, no model loaded) in a session of its own.
 #
 # CUDA 13.0 builds for both this PC's cards (RTX 3090 = sm_86, RTX 5090 = sm_120; Maya needs 12.8+ for Blackwell)
 # and runs against the installed 615.x driver.
@@ -87,8 +88,8 @@ RUN ln -s /usr/bin/ccache /usr/lib/ccache/nvcc
 COPY --from=source /opt/project-maya /opt/project-maya
 
 # the heavy layer: Maya's Python environment, llama.cpp's source, the engines and the vision encoder - the one
-# setup step build.py performs, in order (env, engine, vision, hy4). ccache's objects and pip's downloads live in
-# cache mounts that outlive the build
+# setup step build.py performs, in order (env, engine, vision, hy4, qwen4, nemochonk). ccache's objects and pip's
+# downloads live in cache mounts that outlive the build
 RUN --mount=type=cache,id=project-maya-ccache,target=/root/.cache/ccache \
     --mount=type=cache,id=project-maya-pip,target=/root/.cache/pip \
     ccache --zero-stats >/dev/null; \
