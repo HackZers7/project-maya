@@ -35,3 +35,15 @@ Green with the fix:
   cross-config `.ncslots` restore): PASS.
 - `test_vision.py` (CPU + CUDA, including `check_steered_kept_slots` with `--ablate-default on`): ALL VISION TESTS PASS.
 - Standalone `ctest`: 4/4 PASS. Host `tools.test_setup_nemochonk` + `tools.test_docker_nemochonk`: 30 OK.
+
+Live verification (`project-maya:local` rebuilt from `898c7cdf`, 2-GPU Maya-L split, default `MAYA_NC_ABLATE=on`,
+3,113-token chat A with a PNG -> short chat B -> chat A -> same history with `"ablate": false` -> chat A):
+- Chat B displaced ablated A: `slots: set aside a conversation of 3134 tokens (189.7 MiB, 3 restore points)`.
+- Returning to A (no `ablate` key): `slots: took back a conversation of 3134 tokens (3 restore points)`,
+  `prompt 3152 tokens (3134 reused)`.
+- Same history with `"ablate": false`: A set aside (281.0 MiB), and the engine read from scratch:
+  `prompt 3152 tokens (0 reused) in 2082.4 ms`.
+- Returning to A again (default `ablate=on`): `slots: took back a conversation of 3166 tokens (6 restore points)`,
+  `prompt 3178 tokens (3166 reused)`.
+- Unload wrote `.ncslots` v3 (`slots: wrote 2 conversations (6358 tokens, 532.3 MiB)`); `docker stats` peaked at
+  13.64 GiB / 80 GiB loaded and 526.8 MiB unloaded; test `.ncslots` files moved to `/tmp/maya-slots-backup/`.
