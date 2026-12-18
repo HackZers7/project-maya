@@ -82,7 +82,8 @@ class convo {
     // there, and plans the points to take while ids[reused..] is read (snap_at, room made for them). Returns reused.
     // A live or kept conversation is only reused when its picture signature (pics, the ordered (offset, pixel digest)
     // pairs it was read with) is a prefix of this prompt's; when this prompt adds a picture, reuse stops strictly
-    // before that picture's input offset. An incompatible candidate is skipped without hiding compatible kept ones.
+    // before that picture's input offset. An incompatible candidate is skipped without hiding compatible kept ones,
+    // and a kept conversation read under a different steering key (set_steer) is never a candidate.
     // cold: reuse is off for this request (a cold measurement): nothing is restored and 0 is returned, while the
     // live conversation is still set aside (when keep is on, or pinned) and the prompt's points are planned as usual.
     int64_t prepare(const std::vector<int32_t> & ids, const convo_marks & m, std::vector<int64_t> & snap_at,
@@ -94,9 +95,10 @@ class convo {
     // PAUSE keep: the live conversation is pinned until a prompt continues it or takes it back.
     void keep();
     // The steering setting (nc_backend.h: the control vector, the refusal direction) this conversation is read with;
-    // 0 = none. A prompt with another setting starts over: the live sequence and its points are dropped and the
-    // conversations set aside are given up, since their state is only valid with the setting they were read with. A
-    // steered conversation is never set aside, kept for a next turn or written to the file.
+    // 0 = none (bit 0: control vector, bit 1: refusal ablation). The live conversation and every kept one carry the
+    // key they were read with, and prepare() only restores a kept conversation whose key matches. Changing the key
+    // sets the live conversation aside under its old key (when the backend and keep budget allow) rather than
+    // dropping it, so switching back resumes it; without room in the keep budget it is dropped as before.
     void set_steer(uint32_t key);
     // After a failure: nothing of the live conversation is trusted (the kept ones stay).
     void drop();

@@ -1867,7 +1867,7 @@ struct serve_session::impl {
                 append_options ao;
                 ao.cvec   = cvec_on;
                 ao.ablate = ablate_on;
-                cv.set_steer((cvec_on ? 1u : 0u) | (ablate_on ? 2u : 0u));  // (a change starts the conversation over)
+                cv.set_steer((cvec_on ? 1u : 0u) | (ablate_on ? 2u : 0u));  // (a change sets the old one aside)
                 reused = cv.prepare(r.ids, r.marks, ao.snap_at, opt.no_reuse || r.cold, plan.signature);
                 const std::vector<int64_t> snaps = ao.snap_at;  // the prompt's points, in id indices
                 const int32_t seq = cv.seq();
@@ -2266,7 +2266,8 @@ struct serve_session::impl {
             return;
         }
         if (!s.prepared) {
-            // the steering setting the conversation is read with: a change starts it over (as in the single path)
+            // the steering setting the conversation is read with: a change sets it aside under its old key (as in
+            // the single path)
             s.cv->set_steer((s.cvec_on ? 1u : 0u) | (s.ablate_on ? 2u : 0u));
             s.reused = s.cv->prepare(s.r.ids, s.r.marks, s.snap_at, opt.no_reuse || s.r.cold, s.plan.signature);
             s.prepared = true;

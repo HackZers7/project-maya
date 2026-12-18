@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import pathlib
 import struct
 import subprocess
@@ -14,9 +15,11 @@ import numpy as np
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "tools" / "qwen4"))
 sys.path.insert(0, str(ROOT / "tools" / "nemochonk"))
 import make_tiny_gguf  # noqa: E402
+import ablate_fit as AF  # noqa: E402
 from q4gguf import GGUFWriter, UINT32, INT32, FLOAT32, BOOL, STRING  # noqa: E402
 from serve import nemochonk_vision as NV  # noqa: E402
 
@@ -181,7 +184,8 @@ def run_serve_geni(engine: str, gguf: pathlib.Path, mmproj: pathlib.Path, backen
            "--kv", "f32", "--max-context", "128", "--drafting", drafting, "--spec-min-p", "0"]
     if backend in ("cuda", "hip", "sycl"):
         cmd += ["--gpus", "0"]
-    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    env = dict(os.environ, MAYA_Q4_SLOT_KEEP="0")
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
     assert p.stdin is not None and p.stdout is not None
     info_line = ""
     while True:
@@ -220,7 +224,8 @@ def check_image_prefix(engine, gguf, mmproj, backend, parallel, prompt, single, 
            "--kv", "f32", "--max-context", "128", "--drafting", "off", "--parallel", str(parallel)]
     if backend != "cpu":
         cmd += ["--gpus", "0"]
-    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+    env = dict(os.environ, MAYA_Q4_SLOT_KEEP="0")
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as proc:
         def request(ids, pictures, cold=False):
             rid = "rid=1 " if parallel > 1 else ""
             op = "GENI" if pictures else "GEN"
@@ -359,6 +364,116 @@ def check_kept_picture_slots(engine, gguf, mmproj, backend, prompt, single, rgb1
         print(f"[{backend}] kept-slot picture reuse: PASS")
 
 
+def check_steered_kept_slots(engine, gguf, mmproj, backend, n_embd, prompt, single, rgb1):
+    """Default ablate=on chats use RAM and .ncslots v3 slots; ablate=0 never reuses their state."""
+    import os
+    import zlib
+    with tempfile.TemporaryDirectory(prefix="nc-vis-steer-", ignore_cleanup_errors=True) as sd:
+        d = pathlib.Path(sd)
+        slot_file = d / "slots.ncslots"
+        rng = np.random.default_rng(42)
+        dir_gguf = AF.write_direction(d / "dir.gguf", rng.standard_normal(n_embd), "NemoChonk-Tiny", "test", 2,
+                                      scale=1.5)
+        env = dict(os.environ)
+        env.update({
+            "MAYA_Q4_SLOT_KEEP": "1",
+            "MAYA_Q4_SLOT_CAP": "4",
+            "MAYA_Q4_SLOT_MIN": "1",
+            "MAYA_Q4_SLOT_FILE": str(slot_file),
+        })
+        cmd = [engine, "--serve", "--model", str(gguf), "--mmproj", str(mmproj), "--backend", backend,
+               "--kv", "f32", "--max-context", "128", "--drafting", "off",
+               "--ablate", str(dir_gguf), "--ablate-default", "on"]
+        if backend != "cpu":
+            cmd += ["--gpus", "0"]
+        prompt_b = [20, 21, 4, 22, 23, 24, 25, 26]
+
+        def request(proc, ids, pictures, ablate=None, cold=False):
+            op = "GENI" if pictures else "GEN"
+            image = f"{pictures} " if pictures else ""
+            abl = f"ablate={ablate} " if ablate is not None else ""
+            proc.stdin.write(f"{op} 4 temperature=0 cold={int(cold)} {abl}{image}{','.join(map(str, ids))}\n")
+            proc.stdin.flush()
+            tokens = []
+            for line in proc.stdout:
+                fields = line.split()
+                assert not line.startswith(("ERR ", "REFUSED ")), line
+                if line.startswith("T "):
+                    tokens.append(int(fields[-1]))
+                if line.startswith("DONE "):
+                    assert len(tokens) == 4, line
+                    return tokens, int(fields[-3])
+            raise AssertionError("engine ended before DONE")
+
+        def session(fn):
+            with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True, env=env) as proc:
+                assert any(line.startswith("READY ") for line in proc.stdout)
+                out = fn(proc)
+                proc.stdin.write("QUIT\n")
+                proc.stdin.flush()
+                assert proc.wait(timeout=30) == 0
+                return out, proc.stderr.read()
+
+        def first_run(proc):
+            reply_a, reused = request(proc, prompt, single)  # no ablate key: server default ablate=1
+            assert reused == 0
+            _, reused = request(proc, prompt_b, None)
+            assert reused == 0
+            next_a = prompt + reply_a + [5, 6] + [4]
+            toks_a2, reused = request(proc, next_a, single)
+            assert reused == len(prompt) + 3, (backend, "ablated A2", reused)
+
+            # Flip directly from live ablated A2 to ablate=0 on the same history: never reuse the ablated slot.
+            plain_warm, reused = request(proc, next_a, None, ablate=0)
+            assert reused == 0, (backend, "plain after ablated", reused)
+
+            # And back to default ablate=on: resumes the ablated slot (not the plain one).
+            toks_back, reused = request(proc, next_a, single)
+            assert len(prompt) + 3 <= reused <= len(next_a) - 1 and toks_back == toks_a2, (backend, "ablated back", reused)
+
+            # Cold references on the same tokens match the warm slot-restored answers of each steering key.
+            plain_cold, reused = request(proc, next_a, None, ablate=0, cold=True)
+            assert reused == 0 and plain_cold == plain_warm
+            abl_cold, reused = request(proc, next_a, single, cold=True)
+            assert reused == 0 and abl_cold == toks_a2
+            return next_a, plain_cold, abl_cold
+
+        (next_a, plain_cold, abl_cold), logs1 = session(first_run)
+        assert "slots: set aside" in logs1 and "slots: took back" in logs1, logs1
+        assert slot_file.exists(), f"{backend}: steered .ncslots was not written"
+        assert struct.unpack_from("<I", slot_file.read_bytes(), 4)[0] == 3
+
+        def after_restart(proc):
+            # Cold references on the same tokens under each steering key.
+            plain_ref, _ = request(proc, next_a + [7], None, ablate=0, cold=True)
+            abl_ref, _ = request(proc, next_a + [7], single, cold=True)
+            assert plain_ref != abl_ref, (backend, "tiny direction did not separate greedy tokens")
+
+            # Unablated request first (as if a client flipped ablate=false after the restart): no ablated reuse.
+            plain_got, reused = request(proc, next_a + [7], None, ablate=0)
+            assert plain_got == plain_ref, (backend, "restart plain mismatch", plain_got, plain_ref)
+            # Back to default ablated: resumes only the ablated conversation, never the plain one.
+            abl_got, reused = request(proc, next_a + [7], single)
+            assert abl_got == abl_ref and reused > 0, (backend, "restart ablated reuse", reused)
+            # Flipping ablate=0 again must stay plain (matches a cold plain read of the same tokens).
+            plain_ref2, _ = request(proc, next_a + [7, 8], None, ablate=0, cold=True)
+            plain_got2, _ = request(proc, next_a + [7, 8], None, ablate=0)
+            assert plain_got2 == plain_ref2 and plain_got2 != abl_got
+
+        session(after_restart)
+
+        # An unreleased v2 .ncslots file (no steer_key in its records) is skipped with a clear log line.
+        v2_file = d / "v2.ncslots"
+        head = bytearray(b"Q4CV") + struct.pack("<II", 2, 0) + struct.pack("<I", 0)
+        head += struct.pack("<I", zlib.crc32(head) & 0xFFFFFFFF)
+        v2_file.write_bytes(head)
+        env["MAYA_Q4_SLOT_FILE"] = str(v2_file)
+        _, logs_v2 = session(lambda proc: None)
+        assert "version 2" in logs_v2 and "is not read" not in logs_v2, logs_v2
+        print(f"[{backend}] steered kept slots (default ablate=on): PASS")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--engine", required=True)
@@ -454,6 +569,7 @@ def main() -> int:
             for parallel in (1, 2):
                 check_image_prefix(a.engine, gguf, mmproj, be, parallel, prompt1, mmi1_single, rgb1, rgb2, span2)
             check_kept_picture_slots(a.engine, gguf, mmproj, be, prompt1, mmi1_single, rgb1, rgb2, span2)
+            check_steered_kept_slots(a.engine, gguf, mmproj, be, n_embd_text, prompt1, mmi1_single, rgb1)
 
     print("ALL VISION TESTS PASS")
     return 0

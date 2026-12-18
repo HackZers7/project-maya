@@ -7,7 +7,7 @@
 //   - CPU <-> GPU record portability for f32, f16 and q8 KV modes, with and without MTP
 //   - deferred MTP catch-up flushed on seq_write; verify window and pending tokens cleared on seq_read
 //   - full-record validation before mutation (truncated, corrupted, wrong geometry, trailing bytes)
-//   - nc::convo A -> B -> A kept-slot resume, LRU eviction, steering exclusion, and .ncslots restart
+//   - nc::convo A -> B -> A kept-slot resume, LRU eviction, per-steering-key isolation, and .ncslots v3 restart
 //   - cross-configuration restore: 1 GPU <-> 2-GPU layer split <-> tensor parallelism (TP)
 
 #include "nc_backend.h"
@@ -95,10 +95,11 @@ std::vector<int32_t> decode_from_row(nc::backend & be, int32_t seq, std::vector<
 
 // Drives nc::convo through one prompt + greedy decode of n_new tokens.
 std::vector<int32_t> convo_turn(nc::backend & be, nc::convo & cv, const std::vector<int32_t> & ids, int n_new,
-                                int64_t * reused_out = nullptr, const nc::picture_signature & pics = {}) {
+                                int64_t * reused_out = nullptr, const nc::picture_signature & pics = {},
+                                bool cold = false) {
     nc::append_options ao;
     ao.logits = nc::logits_mode::last;
-    const int64_t reused = cv.prepare(ids, nc::convo_marks{}, ao.snap_at, false, pics);
+    const int64_t reused = cv.prepare(ids, nc::convo_marks{}, ao.snap_at, cold, pics);
     if (reused_out) { *reused_out = reused; }
     check(reused >= 0 && reused < (int64_t) ids.size(), "convo_turn: reused prefix is shorter than the prompt");
     const int32_t seq = cv.seq();
@@ -432,6 +433,8 @@ nc::convo_options slot_opts(const std::filesystem::path & file) {
 }
 
 void test_convo_picture_slots(nc::backend & be, const std::filesystem::path & tmp, const std::string & label);
+void test_convo_steered_slots(nc::model & m, nc::backend & be, const std::filesystem::path & tmp,
+                              const std::string & label);
 
 void test_convo_slots(nc::model & m, nc::backend & be, const std::filesystem::path & tmp,
                       const std::string & label) {
@@ -518,30 +521,164 @@ void test_convo_slots(nc::model & m, nc::backend & be, const std::filesystem::pa
         check(reused == 0, label + ": byte-budget evicted A reads from 0");
     }
 
-    // Steered conversations are never persisted to disk.
-    {
-        const std::filesystem::path steer_file = tmp / (label + "-steered.ncslots");
-        auto so = slot_opts(steer_file);
-        nc::steer_table st;
-        st.kind   = nc::steer_kind::ablation;
-        st.n_embd = (int32_t) m.hp.n_embd;
-        st.dir.assign((size_t) m.hp.n_layer * (size_t) m.hp.n_embd, 0.0f);
-        st.scale.assign(m.hp.n_layer, 0.0f);
-        if (!st.dir.empty()) { st.dir[0] = 1.0f; }
-        if (!st.scale.empty()) { st.scale[0] = 1.0f; }
-        be.set_steer(st);
-        {
-            nc::convo cv(be, so, nullptr);
-            cv.set_steer(2);
-            convo_turn(be, cv, prompt_a, 2);
-            cv.save();
-            cv.set_steer(0);
+    test_convo_picture_slots(be, tmp, label);
+    test_convo_steered_slots(m, be, tmp, label);
+}
+
+// Steered conversations carry their own steer_key: A (ablate) -> B (ablate) -> A resumes from a kept slot, while
+// ablate=0 on the same token IDs never reuses ablated state (in RAM or from .ncslots v3), and vice versa.
+void test_convo_steered_slots(nc::model & m, nc::backend & be, const std::filesystem::path & tmp,
+                              const std::string & label) {
+    if (!be.state_io()) { return; }
+    const std::filesystem::path slot_file = tmp / (label + "-steered.ncslots");
+    const auto o = slot_opts(slot_file);
+    const std::vector<int32_t> prompt_a = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    const std::vector<int32_t> prompt_b = {20, 21, 4, 22, 23, 24, 25, 26, 27, 28, 29, 30};
+
+    nc::steer_table st;
+    st.kind   = nc::steer_kind::ablation;
+    st.n_embd = (int32_t) m.hp.n_embd;
+    st.dir.assign((size_t) m.hp.n_layer * (size_t) m.hp.n_embd, 0.0f);
+    st.scale.assign(m.hp.n_layer, 1.0f);
+    for (int64_t l = 0; l < m.hp.n_layer; ++l) {
+        float * row  = st.dir.data() + (size_t) (l * m.hp.n_embd);
+        float   norm = 0.0f;
+        for (int64_t d = 0; d < m.hp.n_embd; ++d) {
+            row[d] = std::sin((float) (l * 31 + d + 1) * 0.37f);
+            norm += row[d] * row[d];
         }
-        be.clear_steer(nc::steer_kind::ablation);
-        check(!std::filesystem::exists(steer_file), label + ": steered conversation not written to file");
+        norm = std::sqrt(norm);
+        for (int64_t d = 0; d < m.hp.n_embd; ++d) { row[d] /= norm; }
+    }
+    be.set_steer(st);
+
+    std::vector<int32_t> abl_a1, abl_a2, plain_a1, plain_next_a2;
+    {
+        nc::convo cv(be, o, nullptr);
+        cv.set_steer(2);
+        abl_a1 = convo_turn(be, cv, prompt_a, 4);
+        abl_a2 = convo_turn(be, cv, cat(cat(prompt_a, abl_a1), {13, 14, 15}), 4);
+    }
+    {
+        nc::convo cv(be, o, nullptr);
+        cv.set_steer(0);
+        plain_a1 = convo_turn(be, cv, prompt_a, 4);
+        plain_next_a2 = convo_turn(be, cv, cat(cat(prompt_a, plain_a1), {13, 14}), 4);
     }
 
-    test_convo_picture_slots(be, tmp, label);
+    // 1. Ablated A -> ablated B -> ablated A: resumes from the kept slot.
+    {
+        std::vector<std::string> logs;
+        nc::convo cv(be, o, [&](const std::string & s) { logs.push_back(s); });
+        int64_t reused = -1;
+        cv.set_steer(2);
+        check(convo_turn(be, cv, prompt_a, 4, &reused) == abl_a1 && reused == 0, label + ": ablated A1 reads from 0");
+        convo_turn(be, cv, prompt_b, 4, &reused);
+        check(reused == 0 && cv.kept() == 1, label + ": ablated A -> B sets A aside under key 2");
+        const std::vector<int32_t> na = cat(cat(prompt_a, abl_a1), {13, 14, 15});
+        check(convo_turn(be, cv, na, 4, &reused) == abl_a2 &&
+                  reused == (int64_t) (prompt_a.size() + abl_a1.size()),
+              label + ": ablated A2 resumes from kept slot (got " + std::to_string(reused) + ")");
+        bool set_aside_log = false, took_back_log = false;
+        for (const std::string & s : logs) {
+            set_aside_log = set_aside_log || s.find("slots: set aside") != std::string::npos;
+            took_back_log = took_back_log || s.find("slots: took back") != std::string::npos;
+        }
+        check(set_aside_log && took_back_log, label + ": steered kept slot logs set aside and took back");
+
+        // 2. Same token IDs with steering off (key 0): never reuse the ablated live state.
+        const std::filesystem::path mixed_file = tmp / (label + "-steered-mixed.ncslots");
+        nc::convo cv_plain(be, slot_opts(mixed_file), nullptr);
+        cv_plain.set_steer(2);
+        convo_turn(be, cv_plain, prompt_a, 4);
+        cv_plain.set_steer(0);
+        check(convo_turn(be, cv_plain, prompt_a, 4, &reused) == plain_a1 && reused == 0,
+              label + ": unablated request on ablated history reads from 0 in RAM");
+        // Switching back to key 2 restores the ablated conversation that was set aside under key 2.
+        cv_plain.set_steer(2);
+        const std::vector<int32_t> got_back = convo_turn(be, cv_plain, na, 4, &reused);
+        check(got_back == abl_a2 && reused == (int64_t) (prompt_a.size() + abl_a1.size()),
+              label + ": switching back to key 2 restores the ablated kept slot (got " + std::to_string(reused) + ")");
+
+        // A cold request under the other key also reuses nothing and leaves the kept slot intact.
+        cv_plain.set_steer(0);
+        const std::vector<int32_t> got_cold = convo_turn(be, cv_plain, prompt_a, 4, &reused, {}, true);
+        check(got_cold == plain_a1 && reused == 0,
+              label + ": cold unablated request reuses 0 (got " + std::to_string(reused) + ")");
+        check(cv_plain.kept() >= 1, label + ": cold request leaves the ablated kept conversation aside");
+        cv.save();
+        check(std::filesystem::exists(slot_file), label + ": steered conversation is written to .ncslots");
+        if (std::filesystem::exists(slot_file)) {
+            std::ifstream f(slot_file, std::ios::binary);
+            std::vector<uint8_t> head(8);
+            f.read((char *) head.data(), 8);
+            check(rd_u32(head, 4) == 3, label + ": .ncslots layout version is 3");
+        }
+
+        // 4. A mixed v3 file (key 0 live, key 2 kept) restores only the matching key's conversation.
+        cv_plain.save();
+        nc::convo cv_mix(be, slot_opts(mixed_file), nullptr);
+        cv_mix.load();
+        check(cv_mix.kept() >= 1, label + ": v3 .ncslots reloads kept steered conversations");
+        cv_mix.set_steer(0);
+        const std::vector<int32_t> np      = cat(cat(prompt_a, plain_a1), {13, 14});
+        const std::vector<int32_t> got_np  = convo_turn(be, cv_mix, np, 4, &reused);
+        check(got_np == plain_next_a2 && reused == (int64_t) (prompt_a.size() + plain_a1.size()),
+              label + ": v3 .ncslots resumes the plain conversation under key 0 (got " + std::to_string(reused) + ")");
+        cv_mix.set_steer(2);
+        const std::vector<int32_t> got_na2 = convo_turn(be, cv_mix, na, 4, &reused);
+        check(got_na2 == abl_a2 && reused >= (int64_t) (prompt_a.size() + abl_a1.size()),
+              label + ": v3 .ncslots resumes the ablated conversation under key 2 after key 0 (got " +
+                  std::to_string(reused) + ")");
+    }
+
+    // 3. Cross-key isolation across .ncslots save/load: a file holding only one key never serves the other key.
+    {
+        const auto na      = cat(cat(prompt_a, abl_a1), {13, 14, 15});
+        const auto np_cont = cat(cat(cat(prompt_a, plain_a1), {13, 14}), {15, 16});
+        std::vector<int32_t> abl_np_cont;
+        {
+            nc::convo ref(be, o, nullptr);
+            ref.set_steer(2);
+            abl_np_cont = convo_turn(be, ref, np_cont, 4);
+        }
+        for (uint32_t writer_key : {2u, 0u}) {
+            const std::filesystem::path one_file = tmp / (label + "-one-key-" + std::to_string(writer_key) + ".ncslots");
+            {
+                nc::convo cv(be, slot_opts(one_file), nullptr);
+                cv.set_steer(writer_key);
+                convo_turn(be, cv, prompt_a, 4);
+                cv.save();
+            }
+            nc::convo cv(be, slot_opts(one_file), nullptr);
+            cv.load();
+            int64_t reused = -1;
+            if (writer_key == 2) {
+                cv.set_steer(0);
+                const std::vector<int32_t> got = convo_turn(be, cv, prompt_a, 4, &reused);
+                check(got == plain_a1 && reused == 0,
+                      label + ": .ncslots ablated-only state is never reused for key 0 (got " +
+                          std::to_string(reused) + ")");
+            } else {
+                cv.set_steer(2);
+                const std::vector<int32_t> got = convo_turn(be, cv, np_cont, 4, &reused);
+                check(got == abl_np_cont && reused == 0,
+                      label + ": .ncslots plain-only state is never reused for key 2 (got " + std::to_string(reused) +
+                          ")");
+            }
+        }
+        // And the ablated-only file still resumes under key 2 after a key-0 request set it aside.
+        nc::convo cv(be, slot_opts(tmp / (label + "-one-key-2.ncslots")), nullptr);
+        cv.load();
+        int64_t reused = -1;
+        cv.set_steer(0);
+        convo_turn(be, cv, prompt_a, 4, &reused);
+        cv.set_steer(2);
+        const std::vector<int32_t> got = convo_turn(be, cv, na, 4, &reused);
+        check(got == abl_a2 && reused == (int64_t) (prompt_a.size() + abl_a1.size()),
+              label + ": .ncslots ablated state survives key-0 mismatch and resumes under key 2");
+        be.clear_steer(nc::steer_kind::ablation);
+    }
 }
 
 // Picture signatures travel with the live and every kept conversation (layout v2 of .ncslots).
@@ -657,6 +794,34 @@ void test_convo_picture_slots(nc::backend & be, const std::filesystem::path & tm
         }
         check(mentioned, label + ": v1 .ncslots skip is logged clearly");
     }
+
+    // A v2 .ncslots file (picture signatures, no per-conversation steer_key) is skipped cleanly too.
+    {
+        const std::filesystem::path v2_file = tmp / (label + "-v2.ncslots");
+        std::vector<uint8_t> head = {'Q', '4', 'C', 'V'};
+        const auto o2 = slot_opts(v2_file);
+        auto put32 = [](std::vector<uint8_t> & b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) { b.push_back((uint8_t) (v >> (8 * i))); }
+        };
+        put32(head, 2);
+        put32(head, (uint32_t) o2.key.size());
+        head.insert(head.end(), o2.key.begin(), o2.key.end());
+        put32(head, 0);  // 0 records
+        put32(head, nc::crc32_of(head.data(), head.size()));
+        {
+            std::ofstream f(v2_file, std::ios::binary | std::ios::trunc);
+            f.write((const char *) head.data(), (std::streamsize) head.size());
+        }
+        std::vector<std::string> logs;
+        nc::convo cv(be, o2, [&](const std::string & s) { logs.push_back(s); });
+        cv.load();
+        check(cv.kept() == 0, label + ": v2 .ncslots file loads no conversations");
+        bool mentioned = false;
+        for (const std::string & s : logs) {
+            mentioned = mentioned || s.find("version 2") != std::string::npos;
+        }
+        check(mentioned, label + ": v2 .ncslots skip is logged clearly");
+    }
 }
 
 int run_all(int argc, char ** argv) {
@@ -709,6 +874,7 @@ int run_all(int argc, char ** argv) {
         copt.mtp   = mtp;
         auto cpu = nc::make_cpu_backend(*m, copt);
         test_roundtrip_and_validation(*cpu, mtp, "cpu" + suffix);
+        test_convo_slots(*m, *cpu, tmp, "cpu" + suffix);
         if (mtp) {
             copt.kv = "f16";
             auto cpu16 = nc::make_cpu_backend(*m, copt);
