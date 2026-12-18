@@ -10,7 +10,8 @@ Docker now builds the Mistral 5 Nano (`maya-nemochonk`) engine into the image an
 (`MAYA_MODEL=nemochonk-maya-l`, or a runtime `/models/load` switch): `docker/build.py` gains a `nemochonk` stage,
 `docker/build.sh` checks the binary and its libraries, and `docker/start.py` runs the repository's own setup
 against the mounted Maya-L tree on first start and refreshes the context, KV format, MTP drafting, CPU vision
-(`--vision-cpu`) and refusal ablation from `MAYA_NC_*` on every start.
+(`--vision-cpu`) and refusal ablation from `MAYA_NC_*` on every start. NemoChonk's kept-conversation slots get their
+own file (`MAYA_NC_SLOT_*`, `/data/slots/nemochonk-maya-l.ncslots` by default) instead of sharing Qwen4's `.q4slots`.
 
 Docker's Qwen4-35B-A3B now pins unsloth's UD-Q5_K_XL quant (was UD-Q4_K_XL): the kept configuration is rewritten
 for the new quant automatically when it still names the old one, and a config naming the pinned quant is left

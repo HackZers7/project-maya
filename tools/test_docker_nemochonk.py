@@ -78,6 +78,11 @@ class NemoChonkEntrypoint(unittest.TestCase):
                 "MAYA_NC_ABLATE": "on",
                 "MAYA_NC_RAM_GB": "",
                 "MAYA_NC_VISION_CPU": "yes",
+                "MAYA_NC_SLOT_KEEP": "1",
+                "MAYA_NC_SLOT_CAP": "4",
+                "MAYA_NC_SLOT_MIB": "8192",
+                "MAYA_NC_SLOT_FILE": "/data/slots/nemochonk-maya-l.ncslots",
+                "MAYA_NC_SLOT_FILE_MIB": "61440",
             }, clear=True),
             mock.patch.object(self.s.os.path, "isdir", side_effect=self._fake_isdir),
             mock.patch.object(self.s.os.path, "isfile", side_effect=self._fake_isfile),
@@ -153,6 +158,13 @@ class NemoChonkEntrypoint(unittest.TestCase):
         self.assertNotIn("--ram-gb", args)
         self.assertNotIn("--kv-streaming", args)
         self.assertNotIn("--kv-resident", args)
+        self.assertEqual(c["env"], {
+            "MAYA_Q4_SLOT_KEEP": "1",
+            "MAYA_Q4_SLOT_CAP": "4",
+            "MAYA_Q4_SLOT_MIB": "8192",
+            "MAYA_Q4_SLOT_FILE": "/data/slots/nemochonk-maya-l.ncslots",
+            "MAYA_Q4_SLOT_FILE_MIB": "61440",
+        })
 
     def test_refresh_updates_existing_config_without_setup(self):
         self.s.manage_nemochonk(self.cfg)

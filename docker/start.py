@@ -139,6 +139,13 @@ DEFAULTS = {
                                            # engine's own sizing; 0 forces the SSD tier, a number pins the cap
     "MAYA_NC_VISION_CPU": "yes",           # "yes": run the BF16 vision tower on CPU (--vision-cpu, MAYA_VISION_THREADS
                                            # threads) so it never competes for the GPUs' VRAM; "no": on demand on GPU
+    "MAYA_NC_SLOT_KEEP": "1",              # "1": kept conversations outlive the engine (written into this model's
+                                           # own MAYA_Q4_SLOT_* env so NemoChonk never shares Qwen4's slot file;
+                                           # note: upstream's GPU backend has no state_io yet, CPU backend only)
+    "MAYA_NC_SLOT_CAP": "4",               # conversations kept aside besides the live one (in RAM)
+    "MAYA_NC_SLOT_MIB": "8192",            # their RAM at most, MiB (0: no limit)
+    "MAYA_NC_SLOT_FILE": "/data/slots/nemochonk-maya-l.ncslots",  # NemoChonk's own kept-conversations file
+    "MAYA_NC_SLOT_FILE_MIB": "61440",      # the file's cap, MiB (60 GB, like Qwen4's)
     "MAYA_MODEL": "glm-5.3-flash",         # the default model: "glm-5.3-flash", "hy4-flash", "qwen4-35b-a3b" or
                                            # "nemochonk-maya-l"
     "MAYA_MODELS_DIRS": "/models",         # the mounted models root: lets runtime LoRA paths reach adapters placed
@@ -613,6 +620,15 @@ def manage_nemochonk(cfg: str) -> None:
     vcpu = env["MAYA_NC_VISION_CPU"].strip().lower() in ("yes", "on", "1", "true")
     args = set_switch(args, "--vision-cpu", vcpu)
     args = set_flag(args, "--vision-threads", int(env["MAYA_VISION_THREADS"]) if vcpu else None)
+
+    # maya-nemochonk reads the MAYA_Q4_SLOT_* names (nc_main.cpp); pin its own set in this config's env so the
+    # container's Qwen4 slot file is never shared (cfg["env"] overrides the inherited environment for this engine)
+    c.setdefault("env", {})
+    c["env"]["MAYA_Q4_SLOT_KEEP"] = env["MAYA_NC_SLOT_KEEP"]
+    c["env"]["MAYA_Q4_SLOT_CAP"] = env["MAYA_NC_SLOT_CAP"]
+    c["env"]["MAYA_Q4_SLOT_MIB"] = env["MAYA_NC_SLOT_MIB"]
+    c["env"]["MAYA_Q4_SLOT_FILE"] = env["MAYA_NC_SLOT_FILE"]
+    c["env"]["MAYA_Q4_SLOT_FILE_MIB"] = env["MAYA_NC_SLOT_FILE_MIB"]
 
     # the refusal direction, pinned like Qwen4's MAYA_QWEN4_ABLATE: "on" makes it the page default, so
     # every request that leaves `ablate` out projects it (a request's ablate: false still answers stock)
