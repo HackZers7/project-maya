@@ -208,7 +208,7 @@ class Picker(unittest.TestCase):
         p1, p2 = with_manifest(manifest("0" * 40))
         with p1, p2:
             got, _ = self.rows()
-            self.assertEqual(got["rows"][-3:], ["Ling-3.2-air", "Inkling 2 Small", "Inkling 2 Mini"])
+            self.assertEqual(got["rows"][-4:], ["Ling-3.2-air", "NemoChonk Nano 95B-A7B", "Inkling 2 Small", "Inkling 2 Mini"])
             for part in ("inclusionAI's Ling-3.2-air", "Ling-3.2-air-Maya-S (37 GB)", "Linux and Windows", "thinking on or off",
                          "one answer at a time"):
                 self.assertIn(part, got["about"]["Ling-3.2-air"])
@@ -635,6 +635,16 @@ class Steps(unittest.TestCase):
         with self.assertRaises(SystemExit):
             maya.check_parallel(args(parallel=2), "ling")
         self.assertNotIn("ling", maya.PARALLEL_FAMILIES)
+
+    def test_vram_reserve_mib(self):
+        put = maya.set_vram_reserve(cmd := ["--serve"], "ling", 1536)
+        self.assertEqual(put, "--reserve-gb 1.5")
+        self.assertEqual(cmd, ["--serve", "--reserve-gb", "1.5"])
+        _, cfg = self.write(args(vram_reserve_mib=2048))
+        self.assertEqual(cfg["args"][cfg["args"].index("--reserve-gb") + 1], "2")
+        # a new --vram-reserve-mib wins over the kept one from the previous config
+        _, cfg2 = self.write(args(vram_reserve_mib=512))
+        self.assertEqual(cfg2["args"][cfg2["args"].index("--reserve-gb") + 1], "0.5")
 
     def test_bench_knows_it(self):
         _, cfg = self.write(args())

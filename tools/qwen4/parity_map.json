@@ -483,7 +483,8 @@
    "covers": [
     "flag:--prefill-chunk",
     "flag:--chunk",
-    "setting:MAYA_GLM_PREFILL_CHUNK"
+    "setting:MAYA_GLM_PREFILL_CHUNK",
+    "key:hy4/attn_sub"
    ],
    "status": "done",
    "qwen4moe": [
@@ -768,6 +769,7 @@
     "key:vram_used",
     "key:ram_used",
     "key:ram_gb",
+    "key:ram_kind",
     "key:vram_gb",
     "key:ram",
     "key:ssd_gb",
@@ -1149,6 +1151,7 @@
     "setting:MAYA_GLM_SPLIT",
     "setting:MAYA_GLM_SPLIT_CARDS",
     "setting:MAYA_GLM_P2P",
+    "setting:MAYA_Q4_GPU_PEER",
     "setting:MAYA_LINK_PICK",
     "setting:MAYA_GLM_PARALLEL_LOAD",
     "branch:serve/server.py:engine_args",
@@ -1308,7 +1311,8 @@
     "key:launches",
     "setting:graphs",
     "setting:MAYA_MM3_GRAPH",
-    "setting:IK2_GRAPH"
+    "setting:IK2_GRAPH",
+    "flag:ds4/--graphs-check"
    ],
    "status": "planned: GPU backend (G12), 3A (CUDA graphs for decode)",
    "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
@@ -1349,6 +1353,7 @@
     "key:drafting",
     "key:draft",
     "branch:maya.py:keep_drafting",
+    "branch:maya.py:set_drafting",
     "branch:maya.py:hy4_engine_drafting",
     "branch:maya.py:hy4_both_drafters",
     "branch:serve/server.py:speculation_modes"
@@ -2117,6 +2122,7 @@
     "setting:MAYA_MODEL_MANAGEMENT",
     "setting:MAYA_IDLE_UNLOAD_S",
     "setting:MAYA_WEB_UI",
+    "setting:MAYA_NO_OPEN",
     "setting:MAYA_CPU_SENSOR_ROOT"
    ],
    "status": "n/a: the server's own setting; it does not depend on the engine"
@@ -2390,7 +2396,8 @@
     "branch:maya.py:qwen_places",
     "branch:maya.py:q4x_config_migrate",
     "branch:maya.py:mm3_own_dir",
-    "branch:maya.py:glm_draft_length_candidate"
+    "branch:maya.py:glm_draft_length_candidate",
+    "branch:maya.py:compile_engine_qwen4moe_cpu"
    ],
    "status": "n/a: another family's setup detail; maya-qwen4moe's setup is tools/qwen4moe_setup.py (3B)"
   },
@@ -2431,7 +2438,8 @@
     "branch:serve/models.py:context_range",
     "branch:serve/models.py:delete_plan",
     "branch:serve/models.py:runs_from",
-    "branch:serve/models.py:vision_files"
+    "branch:serve/models.py:vision_files",
+    "branch:serve/models.py:folder_size"
    ],
    "status": "done",
    "cuda": "n/a (server side)",
@@ -2450,10 +2458,11 @@
   },
   {
    "id": "local-server-features",
-   "feature": "This deployment's own server features the other engines share through the server, no engine parity item of maya-qwen4moe: the manage gate's extra client IPs (MAYA_MANAGE_ALLOW), the deferred start (MAYA_START_UNLOADED), the GLM ablation vector (the masked vendor prefix's _GLM_ABLATE settings), the per-request load-options (the vision and HY4_PP rows) and the family branches the local server code adds to Service.remodel, Service._load_options_check and maya_parts.make_vision",
+   "feature": "This deployment's own server features the other engines share through the server, no engine parity item of maya-qwen4moe: the manage gate's extra client IPs (MAYA_MANAGE_ALLOW), the deferred start (MAYA_START_UNLOADED), the mounted models root (MAYA_MODELS_DIRS), the GLM ablation vector (the masked vendor prefix's _GLM_ABLATE settings), the per-request load-options (the vision and HY4_PP rows) and the family branches the local server code adds to Service.remodel, Service._load_options_check and maya_parts.make_vision",
    "covers": [
     "setting:MAYA_MANAGE_ALLOW",
     "setting:MAYA_START_UNLOADED",
+    "setting:MAYA_MODELS_DIRS",
     "setting:*_GLM_ABLATE",
     "setting:vision",
     "branch:serve/server.py:Service.remodel",

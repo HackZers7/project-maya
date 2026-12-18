@@ -31,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -609,7 +610,7 @@ class Backends(TempDir):
         self.assertIn("no GPU", Q4S.cpu_note(None))
 
     def test_a_pc_with_no_usable_gpu_is_a_cpu_pc(self):
-        # (check_pc for Qwen4: a PC with no NVIDIA card, or none V100-or-newer, is not refused - the CPU computes it)
+        # (check_pc for Qwen4: a PC with no NVIDIA card, or none Pascal-or-newer, is not refused - the CPU computes it)
         said_out = []
         a = args()
         with mock.patch.object(maya.S, "gpus", return_value=[]), \
@@ -617,17 +618,26 @@ class Backends(TempDir):
             pc = maya.check_pc(a, "qwen4moe")
         self.assertEqual((pc["backend"], pc["gpus"]), ("cpu", []))
         self.assertTrue(any("computes on this PC's CPU" in w for w in said_out), said_out)
-        with mock.patch.object(maya.S, "gpus", return_value=[{"index": 0, "arch": "61", "vram_gb": 12.0,
-                                                              "name": "GeForce GTX 1080 Ti"}]), \
+        with mock.patch.object(maya.S, "gpus", return_value=[{"index": 0, "arch": "52", "vram_gb": 12.0,
+                                                              "name": "Tesla M40"}]), \
                 mock.patch.object(maya, "warn", said_out.append):
             pc = maya.check_pc(a, "qwen4moe")
         self.assertEqual(pc["backend"], "cpu")
-        self.assertTrue(any("older than compute capability 7.0" in w for w in said_out), said_out)
+        self.assertTrue(any("older than compute capability 6.0" in w for w in said_out), said_out)
         # (every other family is refused there, as before)
         with mock.patch.object(maya.S, "gpus", return_value=[]):
             got, out = said(maya.check_pc, args(), "qwen")
         self.assertIsInstance(got, SystemExit)
         self.assertIn("no NVIDIA GPU found", out)
+
+    def test_pascal_only_qwen4_uses_cuda_while_mixed_keeps_volta_floor(self):
+        # (#1685: Pascal-only PCs get min_cc=60 and CUDA; mixed sm_70+ + Pascal rigs stay at min_cc=70)
+        p5200 = [{"index": 0, "arch": "61", "vram_gb": 16.0, "name": "Quadro P5200"}]
+        mixed = [{"index": 0, "arch": "70", "vram_gb": 32.0, "name": "Tesla V100"},
+                 {"index": 1, "arch": "61", "vram_gb": 2.0, "name": "Quadro P400"}]
+        self.assertEqual(maya.qwen4_min_cc(p5200), 60)
+        self.assertEqual(maya.qwen4_min_cc(mixed), 70)
+        self.assertEqual(maya.qwen4_min_cc([]), 60)
 
 
 # ---------------------------------------------------------------------------------------------------- options
@@ -975,6 +985,64 @@ class SideSources(TempDir):
         self.assertIsNone(pending["mtp"])
         self.assertTrue(any("placeholder" in n.lower() for n in pending["notes"]), pending["notes"])
 
+    @PICTURES
+    def test_split_quant_skip_note_and_n_part_resume(self):
+        # 2-part quant paired with Maya's standalone engram table: part 2 is skipped AND notes say why
+        p2 = Q4S.plan(self.man, "ud-q4_k_xl", self.root, engine_flags=ALL_FLAGS)
+        self.assertEqual(p2["skipped"].hub, PARTS14[1])
+        self.assertTrue(any("part 2 of 2" in n and "--ple" in n and p2["table"].local.name in n
+                            for n in p2["notes"]), p2["notes"])
+
+        # 3-part quant (N=3) with standalone engram table: parts 1 & 2 are kept, part 3 is skipped with note
+        p3 = Q4S.plan(self.man, "bf16", self.root, table="Q8_0", mtp="builtin", vision="off",
+                      engine_flags=ALL_FLAGS)
+        self.assertEqual([w.hub for w in p3["wants"] if w.role == "part"], PARTSBF[:2])
+        self.assertEqual(p3["skipped"].hub, PARTSBF[2])
+        self.assertTrue(any("part 3 of 3" in n and "--ple" in n and p3["table"].local.name in n
+                            for n in p3["notes"]), p3["notes"])
+
+        # 3-part quant with table="own": all N=3 parts are wanted, nothing skipped
+        p3_own = Q4S.plan(self.man, "bf16", self.root, table="own", mtp="builtin", vision="off",
+                          engine_flags=ALL_FLAGS)
+        self.assertEqual([w.hub for w in p3_own["wants"] if w.role == "part"], PARTSBF)
+        self.assertIsNone(p3_own["skipped"])
+
+        # Resume after part 1 is already whole on disk:
+        self.write(self.root, PARTSBF[0])
+        # (a) with standalone table: only part 2 and the engram table are missing
+        self.assertEqual([w.hub for w in Q4S.missing(p3)],
+                         [PARTSBF[1], "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file"])
+        gs3 = Q4S.groups(p3, "about")
+        self.assertEqual([g[0] for g in gs3], [self.root / "BF16", self.root / "engram"])
+        self.assertEqual(Q4S.need_bytes(p3), SIZES[PARTSBF[1]] + SIZES["engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file"])
+        # (b) with table="own": parts 2 and 3 are missing; part 1 is kept
+        self.assertEqual([w.hub for w in Q4S.missing(p3_own)], PARTSBF[1:])
+        self.assertEqual(Q4S.need_bytes(p3_own), SIZES[PARTSBF[1]] + SIZES[PARTSBF[2]])
+
+    def test_preflight_before_build_includes_ple_flag(self):
+        seen = []
+
+        def fake_preflight(a, what, folder, files, m):
+            seen.append((what, folder, [f.name for f in files], m["repo"]))
+            return True
+
+        opts = {"table": None, "mtp": "builtin", "vision": "off", "drafting": "auto"}
+        a = args(yes=False, download_model=False)
+        with unittest.mock.patch.object(maya, "check_build_disk_space"), \
+             unittest.mock.patch.object(maya, "preflight_download", side_effect=fake_preflight):
+            self.assertTrue(maya.preflight_qwen4_before_build(a, self.man, "ud-q4_k_xl", self.root, opts, "cuda"))
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[0][2], [Path(PARTS14[0]).name])            # (part 1 only; part 2 skipped)
+        self.assertEqual(seen[1][0], "the engram table")
+        self.assertEqual(seen[1][3], SIDE_REPO)
+        # ISTA GSQ-RCO (separate table) must not raise Refused during preflight
+        seen.clear()
+        with unittest.mock.patch.object(maya, "check_build_disk_space"), \
+             unittest.mock.patch.object(maya, "preflight_download", side_effect=fake_preflight):
+            self.assertTrue(maya.preflight_qwen4_before_build(a, Q4S.load_manifest(), "gsq-rco-iq2_s",
+                                                              self.root, opts, "cuda"))
+        self.assertEqual([s[0] for s in seen][1:], ["the engram table"])
+
 
 # ---------------------------------------------------------------------------------------------------- the config
 class Config(TempDir):
@@ -1048,8 +1116,9 @@ class Config(TempDir):
         self.assertEqual(cfg["gpu"], [2])                                        # (the GPUs stay: the page's fit)
         intel = {"backend": "intel", "gpus": [{"index": 0, "vram_gb": 12.0}]}
         _, cfg = self.write(args(), pc=intel, drafting="off", build="cpu")       # (no --backend sycl in the program)
-        for k, v in maya.INTEL_RUNTIME_ENV.items():
-            self.assertEqual(cfg["env"][k], v)
+        self.assertEqual(cfg["env"]["SYCL_CACHE_PERSISTENT"], "1")
+        self.assertEqual(cfg["env"]["ZES_ENABLE_SYSMAN"], "1")
+        self.assertNotIn("ONEAPI_DEVICE_SELECTOR", cfg["env"])
         self.assertNotIn("--backend", cfg["args"])
         self.assertEqual(cfg["args"][cfg["args"].index("--drafting") + 1], "off")
         with mock.patch.object(Q4S, "ENGINE_BACKENDS", ("cpu", "sycl")):         # (once the SYCL path is in the program)
@@ -1403,15 +1472,18 @@ class IntelAndMixed(TempDir):
 
         def pick(question, intro, opts, default, yes, *x):
             rows[:] = opts
-            return 0 if any(o[0] == "Qwen4-35B-A3B" for o in opts) else len(opts) - 1
+            if any(o[0] == "Qwen4-35B-A3B" for o in opts):
+                return 0
+            return next(i for i, o in enumerate(opts) if o[0] == maya.INTEL_GLM_SHOWN)
         with mock.patch.object(maya, "choose", pick), mock.patch.object(maya, "intel_glm_cfg", return_value=False), \
-                mock.patch.object(maya, "qwen4_fitq_runs_here", return_value=True):
+                mock.patch.object(maya, "qwen4_fitq_runs_here", return_value=True), \
+                mock.patch.object(maya.S, "is_wsl", return_value=False):
             self.assertEqual(maya.choose_intel_model(args(backend="intel"), {}), maya.QWEN4)
-            self.assertEqual(len(rows), 3)                            # (Qwen4-35B-A3B first on Intel with FITQ live)
-            self.assertEqual(rows[0][0], "Qwen4-35B-A3B")
+            self.assertEqual(len(rows), 5)                            # (Qwen4-35B-A3B first on Intel with FITQ live;
+            self.assertEqual(rows[0][0], "Qwen4-35B-A3B")             #  NemoChonk and DeepSeek Maya-XS last)
             with mock.patch.object(Q4S, "ENGINE_BACKENDS", ("cpu", "hip")):
                 self.assertEqual(maya.choose_intel_model(args(backend="intel"), {}), maya.INTEL_GLM_QUANT)
-                self.assertEqual(len(rows), 2)                        # (a build without the SYCL kernels: not offered)
+                self.assertEqual(len(rows), 4)                        # (a build without the SYCL kernels: not offered)
 
     def test_two_gpus_not_yet(self):
         exe = self.root / "build-hip" / "maya-qwen4moe"
@@ -1765,7 +1837,9 @@ class FakeInstall(TempDir):
         cfg = json.loads(got.read_text(encoding="utf-8"))
         self.assertEqual(cfg["args"][cfg["args"].index("--drafting") + 1], "off")
         self.assertNotIn("--mmproj", cfg["args"])
-        self.assertEqual(cfg["env"]["ONEAPI_DEVICE_SELECTOR"], "level_zero:gpu")
+        self.assertEqual(cfg["env"]["SYCL_CACHE_PERSISTENT"], "1")
+        self.assertEqual(cfg["env"]["ZES_ENABLE_SYSMAN"], "1")
+        self.assertNotIn("ONEAPI_DEVICE_SELECTOR", cfg["env"])
 
     def test_the_check_preview(self):
         with mock.patch.object(maya, "mem_gb", return_value=(64.0, 60.0)), \

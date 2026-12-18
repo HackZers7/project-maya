@@ -37,6 +37,78 @@
 #endif
 
 namespace maya::ds4 {
+
+// ---------------------------------------------------------------- MAYA_DS4_GRAPHS: the launch journal
+// (ds4_pdl.cuh tells the story; this is the hooks' storage - the entries and journals the model reads are declared
+// there, next to the hooks.  These are the limits a journal holds, past which the capture disarms rather than feed a
+// graph it cannot verify)
+namespace graphs {
+
+constexpr size_t kMaxEntries = 8192;      // a window's launches, with room (a T=1 window: ~1,300)
+constexpr size_t kMaxArena = 8 << 20;     // a window's parameter bytes, with room (a T=1 window: ~300 KB)
+
+bool note(void (*kernel)(), dim3 grid, dim3 block, size_t smem, int n, const unsigned short* sizes,
+          void* const* vals) {
+    Journal* j = (Journal*) t_journal;
+    if (j == nullptr || j->bad) return t_mode == Mode::kFill;   // nothing around to journal: a fill still suppresses
+    size_t bytes = 0;
+    for (int i = 0; i < n; ++i) bytes += sizes[i];
+    if (n > kMaxArgs || j->e.size() >= kMaxEntries || j->a.size() + bytes > kMaxArena) {
+        j->bad = true;
+        return t_mode == Mode::kFill;
+    }
+    Entry en;
+    en.k = kernel;
+    en.grid = grid;
+    en.block = block;
+    en.smem = smem;
+    en.n = n;
+    en.dyn = t_dyn;
+    en.at = (uint32_t) j->a.size();
+    const size_t a0 = j->a.size();
+    j->a.resize(a0 + bytes);
+    size_t off = a0;
+    for (int i = 0; i < n; ++i) {
+        if (vals[i] != nullptr) std::memcpy(j->a.data() + off, vals[i], sizes[i]);
+        else std::memset(j->a.data() + off, 0, sizes[i]);
+        en.sz[i] = sizes[i];
+        off += sizes[i];
+    }
+    j->e.push_back(en);
+    // a capture journals and lets the launch through into the stream capture; a fill suppresses it (the graph
+    // replays it)
+    return t_mode == Mode::kFill;
+}
+
+}  // namespace graphs
+
+// (glm_fast's moe_win_group - shared GLM kernels, no launch site of ds4's own - reaches the graphs' journal through
+//  this weak hook; a null without ds4's kernels, and the GLM engines launch as they always did.  The eager path
+//  launches through here too, cudaLaunchKernel with the same bytes - the same launch, whichever engine)
+namespace {
+// (glm_fast's moe_win_group - shared GLM kernels, no launch site of ds4's own - reaches the graphs' journal through
+// the weak launch-hook variable glm_fast.cu declares; a null without ds4's kernels, and the GLM engines launch as
+// they always did.  The eager path launches through it too, cudaLaunchKernel with the same bytes - the same launch,
+// whichever engine)
+void glmf_hook(const void* kernel, dim3 grid, dim3 block, size_t smem, cudaStream_t s, const void* arg, int bytes) {
+    void (*k)() = nullptr;
+    std::memcpy(&k, &kernel, sizeof k);
+    void* vp[1] = {const_cast<void*>(arg)};
+    const unsigned short sz[1] = {(unsigned short) bytes};
+    if (!graphs::note(k, grid, block, smem, 1, sz, vp))
+        (void) cudaLaunchKernel(reinterpret_cast<const void*>(k), grid, block, (void**) vp, smem, s);
+}
+}  // namespace
+// (glm_fast.cu holds the launch-hook pointer and offers this setter; point it at our journaling launch before any
+//  moe_win_group runs.  A namespace-scope initializer, not a weak variable: MSVC has no weak symbols, and this TU is
+//  linked whole (ds4_model.cu references its symbols), so the initializer runs before main)
+extern "C" void glmf_install_launch_hook(void (*h)(const void*, dim3, dim3, size_t, cudaStream_t, const void*, int));
+namespace {
+struct Glmf_Hook_Install {
+    Glmf_Hook_Install() { glmf_install_launch_hook(&glmf_hook); }
+} glmf_hook_install_;
+}  // namespace
+
 namespace {
 
 constexpr int kThreads = 256;
@@ -341,8 +413,18 @@ __global__ void __launch_bounds__(kThreads) finish_kernel(float* x, int len, lon
     pdl_wait();
     pdl_trigger();
     const long long v = blockIdx.x;
+    long long dv = v;
+    if (f.dst != nullptr && f.dst_og > 0 && f.vpp > 0) {
+        const long long tok = v / f.vpp;
+        const long long h = v - tok * f.vpp;
+        const long long hpg = f.vpp / f.dst_og;
+        const long long gi = h / hpg;
+        const long long hi = h - gi * hpg;
+        const long long T = (long long) gridDim.x / f.vpp;
+        dv = (gi * T + tok) * hpg + hi;
+    }
     finish_vec<kPack>(x + v * stride, len, f, f.rd > 0 ? f.pos + (int) (blockIdx.x / f.vpp) * f.pos_step : 0,
-                      f.dst != nullptr ? f.dst + v * f.dst_stride : nullptr, v);
+                      f.dst != nullptr ? f.dst + dv * f.dst_stride : nullptr, v);
 }
 // (DS4_MULTI_ATTN) vector v is row v / vpp's: that row's position, its dst row (finish_rows)
 __global__ void __launch_bounds__(kThreads) finish_rows_kernel(float* x, int len, long long stride, Finish f,
@@ -1533,7 +1615,7 @@ void index_tc_launch(int gx, int gy, cudaStream_t s, const float* q, const float
 template <int HD, int KF>
 __global__ void __launch_bounds__(kThreads) index_score_kernel(const float* __restrict__ q, const float* __restrict__ w,
                                                                const uint8_t* __restrict__ kc,
-                                                               const uint8_t* const* __restrict__ k_row, int heads,
+                                                               KeyRows k_rows, int use_rows, int heads,
                                                                int n,
                                                                const int* __restrict__ cand, int cand_stride, int blk,
                                                                Rows lim, float* __restrict__ out,
@@ -1542,7 +1624,7 @@ __global__ void __launch_bounds__(kThreads) index_score_kernel(const float* __re
     pdl_trigger();
     extern __shared__ float qs[];   // heads * HD, then heads weights
     const int t = blockIdx.y;
-    const uint8_t* const kb = k_row != nullptr ? k_row[t] : kc;   // (a multi window's rows: a conversation's own)
+    const uint8_t* const kb = use_rows ? (const uint8_t*) k_rows.p[t] : kc;   // (#1743: a row's keys, by value)
     for (int i = threadIdx.x; i < heads * HD; i += blockDim.x) qs[i] = q[(size_t) t * heads * HD + i];
     for (int i = threadIdx.x; i < heads; i += blockDim.x) qs[heads * HD + i] = w[(size_t) t * 64 + i];
     __syncthreads();
@@ -2489,13 +2571,17 @@ __device__ __forceinline__ uint16_t f2bf_rn(float x) {   // (round to nearest ev
 // group's arithmetic the G = 1 kernel's, operation for operation, on the same tile (the same bits).  PAD (gfx11): the
 // tile's rows PAD values apart beyond 512 and the probabilities' rows 4 apart beyond 16, so the dots' 16-byte reads
 // and the weighted sums' reads of 16 heads' probabilities fall on distinct banks (the same values: the same bits)
-template <int G, int PAD = 0>
+template <int G, int PAD = 0, bool SingleBF16 = false, bool FuseOut = false>
 __global__ void __launch_bounds__(kThreads * G) sparse_attn_wmma_kernel(const float* __restrict__ q,
                                                                         const uint16_t* __restrict__ win,
                                                                         const uint8_t* __restrict__ ckv,
                                                                         const int* __restrict__ sel, int sel_stride,
                                                                         AttnRows ar, const float* __restrict__ sink,
-                                                                        int heads, float scale, float* __restrict__ out) {
+                                                                        int heads, float scale, float* __restrict__ out,
+                                                                        const uint16_t* __restrict__ q16,
+                                                                        uint16_t* __restrict__ o16, int fin_rd,
+                                                                        int fin_pos, const float* __restrict__ fin_freqs,
+                                                                        int fin_og) {
     pdl_wait();
     pdl_trigger();
 #if defined(DS4_ATTN_WMMA)
@@ -2525,8 +2611,20 @@ __global__ void __launch_bounds__(kThreads * G) sparse_attn_wmma_kernel(const fl
     float* pr = pr_[g];
     float *m_run = m_run_[g], *den = den_[g], *tsc = tsc_[g];
     const int lane = lt & 31, wp = lt >> 5, m16 = lane & 15, hi = lane >> 4;
-    ds4_s16 qa[4], qb[4];   // A of the dots: head hb + m16, dimensions wp * 64 + kk * 16 .. + 15
-    {
+    ds4_s16 qa[4];   // A of the dots: head hb + m16, dimensions wp * 64 + kk * 16 .. + 15
+    ds4_s16 qb[SingleBF16 ? 1 : 4];
+    if (q16 != nullptr) {
+        const uint16_t* qh = q16 + ((size_t) t * heads + hb + m16) * d + wp * 64;
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk)
+#pragma unroll
+            for (int e = 0; e < 16; ++e) {
+                const float v = __half2float(__ushort_as_half(qh[kk * 16 + e]));
+                const uint16_t h = f2bf_rn(v);
+                qa[kk][e] = (short) h;
+                if constexpr (!SingleBF16) qb[kk][e] = (short) f2bf_rn(v - bf16f(h));
+            }
+    } else {
         const float* qh = q + ((size_t) t * heads + hb + m16) * d + wp * 64;
 #pragma unroll
         for (int kk = 0; kk < 4; ++kk)
@@ -2535,7 +2633,7 @@ __global__ void __launch_bounds__(kThreads * G) sparse_attn_wmma_kernel(const fl
                 const float v = qh[kk * 16 + e];
                 const uint16_t h = f2bf_rn(v);
                 qa[kk][e] = (short) h;
-                qb[kk][e] = (short) f2bf_rn(v - bf16f(h));
+                if constexpr (!SingleBF16) qb[kk][e] = (short) f2bf_rn(v - bf16f(h));
             }
     }
     if (lt < R) {
@@ -2616,7 +2714,7 @@ __global__ void __launch_bounds__(kThreads * G) sparse_attn_wmma_kernel(const fl
                 kb[2 * e + 1] = (short) (w[e] >> 16);
             }
             s = attn_wmma(qa[kk], kb, s);
-            s = attn_wmma(qb[kk], kb, s);
+            if constexpr (!SingleBF16) s = attn_wmma(qb[kk], kb, s);
         }
 #pragma unroll
         for (int i = 0; i < 8; ++i) sp[wp][attn_wmma_row(i, hi) * R + m16] = s[i];
@@ -2650,7 +2748,7 @@ __global__ void __launch_bounds__(kThreads * G) sparse_attn_wmma_kernel(const fl
             const float p = pr[m16 * PS + r];
             const uint16_t h = f2bf_rn(p);
             pa[r] = (short) h;
-            pb[r] = (short) f2bf_rn(p - bf16f(h));
+            if constexpr (!SingleBF16) pb[r] = (short) f2bf_rn(p - bf16f(h));
         }
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {   // B: output dimension wp * 64 + nt * 16 + m16 of the tile's rows
@@ -2661,18 +2759,66 @@ __global__ void __launch_bounds__(kThreads * G) sparse_attn_wmma_kernel(const fl
 #pragma unroll
             for (int r = 0; r < R; ++r) vb[r] = (short) vc[r * DS];
             acc[nt] = attn_wmma(pa, vb, acc[nt]);
-            acc[nt] = attn_wmma(pb, vb, acc[nt]);
+            if constexpr (!SingleBF16) acc[nt] = attn_wmma(pb, vb, acc[nt]);
         }
         sync();
     }
-#pragma unroll
-    for (int nt = 0; nt < 4; ++nt)
+    if constexpr (FuseOut) {
+        const int r0 = d - fin_rd;
+        const int pos = fin_pos + t;
+        const long long hpg = fin_og > 0 ? heads / fin_og : 0;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int h = attn_wmma_row(i, hi);
-            const float dn = den[h] + expf(sink[hb + h] - m_run[h]);
-            out[((size_t) t * heads + hb + h) * d + wp * 64 + nt * 16 + m16] = acc[nt][i] / dn;
+            const float inv_dn = 1.0f / (den[h] + expf(sink[hb + h] - m_run[h]));
+            float v[4];
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) v[nt] = acc[nt][i] * inv_dn;
+            if (fin_rd > 0) {
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int e = wp * 64 + nt * 16 + m16;
+                    const float other = __shfl_xor_sync(0xffffffffu, v[nt], 1);
+                    if (e >= r0) {
+                        const int ri = (e - r0) >> 1;
+                        const float ang = (float) pos * fin_freqs[ri];
+                        const float cs = cosf(ang);
+                        const float sn = -sinf(ang);
+                        v[nt] = (((e - r0) & 1) == 0) ? (v[nt] * cs - other * sn) : (other * sn + v[nt] * cs);
+                    }
+                }
+            }
+#pragma unroll
+            for (int g32 = 0; g32 < 2; ++g32) {
+                float a = fmaxf(fabsf(v[2 * g32]), fabsf(v[2 * g32 + 1]));
+#pragma unroll
+                for (int o = 8; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+                const float sc = pow2_ceil(fmaxf(a, 1e-4f) * (1.0f / 448.0f));
+                v[2 * g32] = fp8_rt(fminf(fmaxf(v[2 * g32] / sc, -448.0f), 448.0f)) * sc;
+                v[2 * g32 + 1] = fp8_rt(fminf(fmaxf(v[2 * g32 + 1] / sc, -448.0f), 448.0f)) * sc;
+            }
+            const long long head = hb + h;
+            long long dv = (long long) t * heads + head;
+            if (hpg > 0) {
+                const long long gi = head / hpg;
+                const long long hi_g = head - gi * hpg;
+                dv = (gi * (long long) gridDim.y + t) * hpg + hi_g;
+            }
+            uint16_t* dp = o16 + dv * d + wp * 64 + m16;
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) dp[nt * 16] = __half_as_ushort(__float2half_rn(v[nt]));
         }
+    } else {
+        (void) o16, (void) fin_rd, (void) fin_pos, (void) fin_freqs, (void) fin_og;
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int h = attn_wmma_row(i, hi);
+                const float dn = den[h] + expf(sink[hb + h] - m_run[h]);
+                out[((size_t) t * heads + hb + h) * d + wp * 64 + nt * 16 + m16] = acc[nt][i] / dn;
+            }
+    }
 #endif
 }
 
@@ -3226,11 +3372,47 @@ __global__ void __launch_bounds__(1024) confidence_kernel(const float* __restric
 }
 
 // ---------------------------------------------------------------- engram
+__device__ __forceinline__ float eg_fitq_value(const uint8_t* rows, const uint8_t* scales, int e, int fmt) {
+    const uint16_t sh = (uint16_t) scales[0] | ((uint16_t) scales[1] << 8);
+    const float sc = __half2float(__ushort_as_half(sh));
+    if (fmt == 4) {   // FITQ int8row: u8[hd] + fp16 scale
+        return sc * (float) ((int32_t) rows[e] - 128);
+    }
+    // fmt == 5: FITQ packedrow t4 (hd multiple of 256; 128 bytes per 256-val ring; float unit in scales[4..7])
+    const uint32_t ubits = (uint32_t) scales[4] | ((uint32_t) scales[5] << 8) |
+                           ((uint32_t) scales[6] << 16) | ((uint32_t) scales[7] << 24);
+    const float unit = __uint_as_float(ubits);
+    const int blk = e >> 8;
+    const int le  = e & 255;
+    const int step = le >> 2;
+    const uint32_t* w = reinterpret_cast<const uint32_t*>(rows + (size_t) blk * 128u);
+    const int start = ((step + 1) * 8 - 32) & 511;
+    const int wi = start >> 5, bo = start & 31;
+    const uint32_t hi = w[wi], lo = w[(wi + 1) & 15];
+    const uint32_t x = bo ? ((hi << bo) | (lo >> (32 - bo))) : hi;
+    constexpr uint32_t k0[4] = {0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
+    constexpr uint32_t k1[4] = {0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
+    const uint32_t a = x * k0[step & 3];
+    const uint32_t b = x * k1[step & 3];
+    const uint32_t cv = (a & 0x0F0F0F0Fu) + ((a >> 4) & 0x0F0F0F0Fu) + (b & 0x0F0F0F0Fu);
+    const uint32_t fv = (w[16 + (step >> 2)] >> (2 * (step & 3))) & 0x03030303u;
+    const uint32_t q4 = cv + (fv << 2);
+    const uint32_t q  = (q4 >> (8 * (le & 3))) & 0xFFu;
+    return ((float) q - (7296.0f / 256.0f)) * unit * sc;
+}
+
 __global__ void engram_dequant_kernel(const uint8_t* __restrict__ rows, const uint8_t* __restrict__ scales, int hd,
                                       float* __restrict__ out, int fmt) {
     pdl_wait();
     pdl_trigger();
     const int r = blockIdx.x;
+    if (fmt >= 4) {
+        const uint8_t* rr = rows + (size_t) r * hd;
+        const uint8_t* ss = scales + (size_t) r * (hd / 32);
+        for (int e = threadIdx.x; e < hd; e += blockDim.x)
+            out[(size_t) r * hd + e] = eg_fitq_value(rr, ss, e, fmt);
+        return;
+    }
     if (fmt != 0) {   // (ggml Q6_K / IQ4_NL / Q5_K blocks at the row's start: eg_block_value)
         for (int e = threadIdx.x; e < hd; e += blockDim.x)
             out[(size_t) r * hd + e] = eg_block_value(rows + (size_t) r * hd, e, fmt);
@@ -4241,6 +4423,31 @@ __global__ void hc_post_inplace_kernel(const float* __restrict__ y, float* h, co
         r[(size_t) k * dim + e] = a;
     }
 }
+__global__ void hc_post_inplace_v4_kernel(const float* __restrict__ y, float* h, const float* __restrict__ post,
+                                          const float* __restrict__ comb, int dim4, int hc) {
+    pdl_wait();
+    pdl_trigger();
+    const int e4 = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (e4 >= dim4) return;
+    float4* r = (float4*) h + (size_t) t * hc * dim4;
+    float4 rv[8];
+    for (int j = 0; j < hc; ++j) rv[j] = r[(size_t) j * dim4 + e4];
+    const float4 yv = ((const float4*) y)[(size_t) t * dim4 + e4];
+    const float* pt = post + (size_t) t * 8;
+    const float* cb = comb + (size_t) t * 64;
+    for (int k = 0; k < hc; ++k) {
+        const float pk = pt[k];
+        float4 a = make_float4(pk * yv.x, pk * yv.y, pk * yv.z, pk * yv.w);
+        for (int j = 0; j < hc; ++j) {
+            const float c = cb[j * hc + k];
+            a.x += c * rv[j].x;
+            a.y += c * rv[j].y;
+            a.z += c * rv[j].z;
+            a.w += c * rv[j].w;
+        }
+        r[(size_t) k * dim4 + e4] = a;
+    }
+}
 
 __global__ void __launch_bounds__(kThreads) hc_mix_scale_kernel(const float* __restrict__ h, int hcdim, int n_mix,
                                                                 float eps, float* mixes) {
@@ -4258,6 +4465,91 @@ __global__ void __launch_bounds__(kThreads) hc_mix_scale_kernel(const float* __r
     if (threadIdx.x < n_mix) mixes[(size_t) t * 32 + threadIdx.x] *= inv;
 }
 
+__global__ void __launch_bounds__(kThreads) hc_mix_scale_chunk_kernel(
+    const float* __restrict__ h, const float* __restrict__ fn, int hcdim, int n_mix, int T, float eps,
+    float* __restrict__ mixes) {
+    pdl_wait();
+    pdl_trigger();
+    constexpr int kMT = 8;
+    constexpr int kKT = 256;
+    const int t0 = (int) blockIdx.x * kMT;
+    const int tid = (int) threadIdx.x;
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+    const int rload = tid >> 6;
+    const int c4 = (tid & 63) * 4;
+    __shared__ float hs[kMT][kKT];
+    __shared__ float ss_part[kMT][2];
+    __shared__ float inv_s[kMT];
+
+    float acc[4][kMT];
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+        for (int mt = 0; mt < kMT; ++mt) acc[mi][mt] = 0.0f;
+
+    float ss0 = 0.0f, ss1 = 0.0f;
+    const int t_a = t0 + rload, t_b = t0 + rload + 4;
+    const float* ha = t_a < T ? h + (size_t) t_a * hcdim : nullptr;
+    const float* hb = t_b < T ? h + (size_t) t_b * hcdim : nullptr;
+
+    for (int k = 0; k < hcdim; k += kKT) {
+        if (ha != nullptr) {
+            const float4 v = *(const float4*) (ha + k + c4);
+            *(float4*) (&hs[rload][c4]) = v;
+            ss0 += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+        if (hb != nullptr) {
+            const float4 v = *(const float4*) (hb + k + c4);
+            *(float4*) (&hs[rload + 4][c4]) = v;
+            ss1 += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+            const int m = w + mi * 8;
+            if (m >= n_mix) break;
+            const float* wm = fn + (size_t) m * hcdim + k;
+            const float4 w0 = *(const float4*) (wm + lane * 4);
+            const float4 w1 = *(const float4*) (wm + 128 + lane * 4);
+#pragma unroll
+            for (int mt = 0; mt < kMT; ++mt) {
+                if (t0 + mt >= T) break;
+                const float4 h0 = *(const float4*) (&hs[mt][lane * 4]);
+                const float4 h1 = *(const float4*) (&hs[mt][128 + lane * 4]);
+                acc[mi][mt] += h0.x * w0.x + h0.y * w0.y + h0.z * w0.z + h0.w * w0.w +
+                               h1.x * w1.x + h1.y * w1.y + h1.z * w1.z + h1.w * w1.w;
+            }
+        }
+        __syncthreads();
+    }
+
+    ss0 = warp_sum(ss0);
+    ss1 = warp_sum(ss1);
+    if (lane == 0) {
+        ss_part[rload][w & 1] = ss0;
+        ss_part[rload + 4][w & 1] = ss1;
+    }
+    __syncthreads();
+    if (tid < kMT) {
+        const float ss = ss_part[tid][0] + ss_part[tid][1];
+        inv_s[tid] = rsqrtf(ss / (float) hcdim + eps);
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+        const int m = w + mi * 8;
+        if (m >= n_mix) break;
+#pragma unroll
+        for (int mt = 0; mt < kMT; ++mt) {
+            if (t0 + mt >= T) break;
+            const float s = warp_sum(acc[mi][mt]);
+            if (lane == 0) mixes[(size_t) (t0 + mt) * 32 + m] = s * inv_s[mt];
+        }
+    }
+}
+
 __global__ void engram_dequant_tok_kernel(const uint8_t* __restrict__ src, size_t per, int cols, int hd,
                                           float* __restrict__ out, int fmt) {
     pdl_wait();
@@ -4265,6 +4557,11 @@ __global__ void engram_dequant_tok_kernel(const uint8_t* __restrict__ src, size_
     const int r = blockIdx.x, t = r / cols, c = r - t * cols;
     const uint8_t* rows = src + (size_t) t * per + (size_t) c * hd;
     const uint8_t* scales = src + (size_t) t * per + (size_t) cols * hd + (size_t) c * (hd / 32);
+    if (fmt >= 4) {
+        for (int e = threadIdx.x; e < hd; e += blockDim.x)
+            out[(size_t) r * hd + e] = eg_fitq_value(rows, scales, e, fmt);
+        return;
+    }
     if (fmt != 0) {   // (ggml Q6_K / IQ4_NL / Q5_K blocks at the row's start: eg_block_value)
         for (int e = threadIdx.x; e < hd; e += blockDim.x)
             out[(size_t) r * hd + e] = eg_block_value(rows, e, fmt);
@@ -4344,6 +4641,33 @@ __global__ void moe_combine_kernel(float* acc, const float* __restrict__ y, cons
         a = __fmaf_rn(w[(size_t) t * kPicks + i], y[(size_t) (r - r0) * dim + e], a);
     }
     acc[(size_t) t * dim + e] = a;
+}
+__global__ void moe_combine_v4_kernel(float* acc, const float* __restrict__ y, const int* __restrict__ pos,
+                                      const float* __restrict__ w, int k, int r0, int r1, int dim4) {
+    pdl_wait();
+    pdl_trigger();
+    const int e4 = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (e4 >= dim4) return;
+    bool any = false;
+    for (int i = 0; i < k; ++i) {
+        const int r = pos[(size_t) t * kPicks + i];
+        any = any || (r >= r0 && r < r1);
+    }
+    if (!any) return;
+    float4* a4 = (float4*) acc;
+    const float4* y4 = (const float4*) y;
+    float4 a = a4[(size_t) t * dim4 + e4];
+    for (int i = 0; i < k; ++i) {
+        const int r = pos[(size_t) t * kPicks + i];
+        if (r < r0 || r >= r1) continue;
+        const float wi = w[(size_t) t * kPicks + i];
+        const float4 yv = y4[(size_t) (r - r0) * dim4 + e4];
+        a.x = __fmaf_rn(wi, yv.x, a.x);
+        a.y = __fmaf_rn(wi, yv.y, a.y);
+        a.z = __fmaf_rn(wi, yv.z, a.z);
+        a.w = __fmaf_rn(wi, yv.w, a.w);
+    }
+    a4[(size_t) t * dim4 + e4] = a;
 }
 
 // logprob_rows: one block a row.  A value is the row's logit after the penalties (the window's ids marked in a shared
@@ -4474,6 +4798,7 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl,
                    unsigned vl, int na0, int na1, Resp* resp, int* cpu_any, const unsigned* host_done,
                    unsigned* count, float prior) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: req - the mailbox's ring slot - and the request's sequence)
     if (req == nullptr || host_done == nullptr) resp = nullptr;
     if (resp == nullptr) cpu_any = nullptr;
     const ResidentSkip rs = resident_skip();
@@ -4482,10 +4807,12 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
     if (req != nullptr) pdl_launch(publish_kernel, 1, 1, 0, s, req, T, seq, na0, na1, resp, cpu_any, host_done);
 }
 void route_ahead(const float* logits, const float* bias, int n, int m, int T, Req* req, int off, cudaStream_t s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: req - the mailbox's ring slot)
     if (req != nullptr && m > 0 && T > 0 && n <= 1024 && off + m <= kAhead)
         pdl_launch(route_ahead_kernel, T, 512, 0, s, logits, bias, n, m, req, off);
 }
 bool route_pair(const RoutePair& a, cudaStream_t s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the mailbox's ring slot and the request's sequence, both inside)
     if (a.req == nullptr || a.n < 1 || a.n > 1024 || a.k < 1 || a.k > kPicks || a.a_n < 1 || a.a_n > 1024 || a.m < 1 ||
         a.off < 0 || a.off + a.m > kAhead || a.dim < 1 || a.dim > kMaxDim || a.T < 1 || a.T > kWin)
         return false;
@@ -4502,15 +4829,20 @@ bool route_pair(const RoutePair& a, cudaStream_t s) {
         return e != nullptr && std::atoi(e) == 1 ? 1 : 0;
     }();
     if (!pub_env) b.pub_cnt = nullptr;
-    route_pair_kernel<<<dim3(2, (unsigned) b.T), 512, 0, s>>>(b);
+    raw_launch(route_pair_kernel, dim3(2, (unsigned) b.T), 512, 0, s, b);
     if (cudaGetLastError() != cudaSuccess) return false;   // (a routing that did not go in is never published)
     if (b.pub_cnt != nullptr) return true;   // (DS4_PUB_FOLD: published by the launch's last block)
-    publish_kernel<<<1, 1, 0, s>>>(a.req, a.T, a.seq, a.na0, a.na1, nullptr, nullptr, nullptr);
+    raw_launch(publish_kernel, 1, 1, 0, s, a.req, a.T, a.seq, a.na0, a.na1, (Resp*) nullptr, (int*) nullptr,
+               (const unsigned*) nullptr);
     return cudaGetLastError() == cudaSuccess;
 }
-void wait_seq(const unsigned* seq_ptr, unsigned seq, cudaStream_t s) { pdl_launch(wait_seq_kernel, 1, 32, 0, s, seq_ptr, seq); }
+void wait_seq(const unsigned* seq_ptr, unsigned seq, cudaStream_t s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the answer's ring slot and the sequence it must reach)
+    pdl_launch(wait_seq_kernel, 1, 32, 0, s, seq_ptr, seq);
+}
 void wait_seq_pf(const unsigned* seq_ptr, unsigned seq, const PfSet& pf, unsigned* stop, unsigned tok, int blocks,
                  cudaStream_t s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the answer's ring slot and the sequence it must reach)
     pdl_launch(wait_seq_pf_kernel, 1 + std::max(1, blocks), 256, 0, s, seq_ptr, seq, pf, stop, tok);
 }
 // DS4_MOE_LATE_PART: a row's host answer (the CPU lane's / helper's weighted sum) added after the group's all-reduce,
@@ -4560,27 +4892,67 @@ bool late_post(float* out, int T, int dim, const float* part, size_t stride, con
                cudaStream_t s) {
     if (T < 1 || dim % 4 != 0 || hp.dim != dim || hp.hc < 1 || hp.hc > 8 || hp.res == nullptr || hp.out == nullptr)
         return false;
+    // (MAYA_DS4_GRAPHS: part and flag are the answer's ring slot - resps[slot], a slot a window - the late path's
+    //  site moves with it and the replay re-feeds it; the static contract baked the first window's slot and every
+    //  replay after read a stale one's answer - the DEBUG probe's find, a GSM8K flip now and then and a production
+    //  serve's ring turning fast)
+    graphs::Dyn dyn;
     pdl_launch(late_post_kernel, dim3(std::max(1, cdiv(dim / 4, kThreads)), T), kThreads, 0, s, out, dim / 4, part, stride,
                flag, hp);
     return true;
 }
 void add_part_rows(float* out, int T, int dim, const float* part, size_t stride, const int* flag, cudaStream_t s) {
     // (dim and stride multiples of 4, out and part 16-byte aligned: a decode row's [D] floats, Resp's part rows)
-    if (T > 0) pdl_launch(add_part_rows_kernel, dim3(std::max(1, cdiv(dim / 4, kThreads)), T), kThreads, 0, s, out, dim / 4,
-                          part, stride, flag);
+    // (as late_post's: part / flag are the answer's ring slot, a slot a window under graphs)
+    if (T > 0) {
+        graphs::Dyn dyn;
+        pdl_launch(add_part_rows_kernel, dim3(std::max(1, cdiv(dim / 4, kThreads)), T), kThreads, 0, s, out, dim / 4,
+                   part, stride, flag);
+    }
 }
 void helper_take(const Req* req, unsigned seq, int k, int dim, const unsigned long long* tab, int n,
                  unsigned long long* plan, float* w, float* x, unsigned* ack, const unsigned* quit, cudaStream_t s) {
     helper_take_kernel<<<1, 256, 0, s>>>(req, seq, k, dim, tab, n, plan, w, x, ack, quit);
 }
-void signal_seq(unsigned* flag, unsigned seq, cudaStream_t s) { signal_seq_kernel<<<1, 1, 0, s>>>(flag, seq); }
+void signal_seq(unsigned* flag, unsigned seq, cudaStream_t s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the flag's sequence; the helper path never runs under graphs, the mark
+    signal_seq_kernel<<<1, 1, 0, s>>>(flag, seq);   //  costs nothing and keeps the story straight)
+}
 void init_pre(float* pre, int T, cudaStream_t s) { pdl_launch(init_pre_kernel, cdiv(T * 8, 128), 128, 0, s, pre, T); }
 
 void embed(const uint16_t* rows, int T, float* h, int dim, int hc, cudaStream_t s) {
     pdl_launch(embed_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, rows, h, dim, hc);
 }
 
+__global__ void __launch_bounds__(kThreads) rope_f16_inplace_kernel(
+    uint16_t* __restrict__ x, int n_vec, int len, int rd, int pos, int vpp, const float* __restrict__ freqs) {
+    pdl_wait();
+    pdl_trigger();
+    const int half_rd = rd >> 1;
+    const long long total = (long long) n_vec * half_rd;
+    for (long long idx = (long long) blockIdx.x * kThreads + threadIdx.x; idx < total;
+         idx += (long long) gridDim.x * kThreads) {
+        const int v = (int) (idx / half_rd);
+        const int i = (int) (idx - (long long) v * half_rd);
+        const int e = len - rd + (i << 1);
+        uint16_t* p = x + (size_t) v * len + e;
+        const float a = __half2float(__ushort_as_half(p[0]));
+        const float b = __half2float(__ushort_as_half(p[1]));
+        const float ang = (float) (pos + v / vpp) * freqs[i];
+        const float c = cosf(ang);
+        const float sn = sinf(ang);
+        p[0] = __half_as_ushort(__float2half_rn(a * c - b * sn));
+        p[1] = __half_as_ushort(__float2half_rn(a * sn + b * c));
+    }
+}
+void rope_f16_inplace(uint16_t* x, int n_vec, int len, int rd, int pos, int vpp, const float* freqs, cudaStream_t s) {
+    if (n_vec <= 0 || rd <= 0 || (rd & 1) != 0 || rd > len || vpp <= 0) return;
+    const long long total = (long long) n_vec * (rd >> 1);
+    const unsigned blocks = (unsigned) std::min<long long>(65535, (total + kThreads - 1) / kThreads);
+    pdl_launch(rope_f16_inplace_kernel, blocks, kThreads, 0, s, x, n_vec, len, rd, pos, vpp, freqs);
+}
 void finish(float* x, int n_vec, int len, long long stride, const Finish& f, cudaStream_t s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: f.pos - the window's RoPE position - and its packed-row destinations)
     if (len > kFinMax * kThreads) {
         std::fprintf(stderr, "ds4 finish: a vector of %d values is more than %d\n", len, kFinMax * kThreads);
         return;
@@ -4601,6 +4973,7 @@ void finish(float* x, int n_vec, int len, long long stride, const Finish& f, cud
         pdl_launch(finish_kernel<false>, n_vec, kThreads, 0, s, x, len, stride, f);
 }
 bool finish_rows(float* x, int n_vec, int len, long long stride, const Finish& f, const FinishRows& r, cudaStream_t s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: every row's own position)
     if (len > kFinMax * kThreads || f.pdst != nullptr || f.q8 != nullptr || f.vpp < 1 || n_vec > kWin * f.vpp) {
         std::fprintf(stderr, "ds4 finish_rows: %d vectors of %d values (%d a row) not covered\n", n_vec, len, f.vpp);
         return false;
@@ -4631,18 +5004,35 @@ void hc_post(const float* y, const float* res, const float* post, const float* c
     pdl_launch(hc_post_kernel, dim3(cdiv(dim * hc, kThreads), T), kThreads, 0, s, y, res, post, comb, dim, hc, out);
 }
 
+static bool kern_prompt_fast(const char* name) {
+    if (const char* e = std::getenv(name); e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
+    const char* pf = std::getenv("DS4_PROMPT_FAST");
+    return pf != nullptr && std::atoi(pf) != 0;
+}
 void hc_post_inplace(const float* y, float* h, const float* post, const float* comb, int dim, int hc, int T,
                      cudaStream_t s) {
+    static const bool v4 = kern_prompt_fast("DS4_VEC4_POST");
+    if (v4 && T >= 64 && (dim & 3) == 0 && (((uintptr_t) y | (uintptr_t) h) & 15u) == 0) {
+        pdl_launch(hc_post_inplace_v4_kernel, dim3(cdiv(dim / 4, kThreads), T), kThreads, 0, s, y, h, post, comb,
+                   dim / 4, hc);
+        return;
+    }
     pdl_launch(hc_post_inplace_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, y, h, post, comb, dim, hc);
 }
 void project_out(float* y, const float* r, float scale, int dim, int T, cudaStream_t s) {
-    if (T > 0) project_out_kernel<<<T, 1024, 0, s>>>(y, r, scale, dim);
+    if (T > 0) raw_launch(project_out_kernel, T, 1024, 0, s, y, r, scale, dim);
 }
 void hc_mix_scale(const float* h, int hcdim, int n_mix, int T, float eps, float* mixes, cudaStream_t s) {
     pdl_launch(hc_mix_scale_kernel, T, kThreads, 0, s, h, hcdim, n_mix, eps, mixes);
 }
+bool hc_mix_scale_chunk(const float* h, const float* fn, int hcdim, int n_mix, int T, float eps, float* mixes,
+                        cudaStream_t s) {
+    if (T <= 0 || hcdim <= 0 || (hcdim & 255) != 0 || n_mix <= 0 || n_mix > 32) return false;
+    pdl_launch(hc_mix_scale_chunk_kernel, cdiv(T, 8), kThreads, 0, s, h, fn, hcdim, n_mix, T, eps, mixes);
+    return true;
+}
 void hc_split_pre_norm(const HcFuse& a, cudaStream_t s, int T) {
-    hc_split_pre_norm_kernel<<<dim3(2, (unsigned) std::max(1, T)), 1024, 0, s>>>(a);
+    raw_launch(hc_split_pre_norm_kernel, dim3(2, (unsigned) std::max(1, T)), 1024, 0, s, a);
 }
 void hc_msn(const HcMsn& a, cudaStream_t s, int T) {
     if (T > 0) pdl_launch(hc_msn_kernel, dim3((a.n_mix + 3) / 4 + 1, T), 1024, 0, s, a);
@@ -4694,7 +5084,14 @@ void moe_x_finish(float* acc, const long long* acc64, size_t n, cudaStream_t s) 
 }
 void moe_combine(float* acc, const float* y, const int* pos, const float* w, int T, int k, int r0, int r1, int dim,
                  cudaStream_t s) {
-    if (r1 > r0 && T > 0) pdl_launch(moe_combine_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, acc, y, pos, w, k, r0, r1, dim);
+    if (r1 <= r0 || T <= 0) return;
+    static const bool v4 = kern_prompt_fast("DS4_VEC4_POST");
+    if (v4 && T >= 64 && (dim & 3) == 0 && (((uintptr_t) acc | (uintptr_t) y) & 15u) == 0) {
+        pdl_launch(moe_combine_v4_kernel, dim3(cdiv(dim / 4, kThreads), T), kThreads, 0, s, acc, y, pos, w, k, r0, r1,
+                   dim / 4);
+        return;
+    }
+    pdl_launch(moe_combine_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, acc, y, pos, w, k, r0, r1, dim);
 }
 
 void gemv_f16(const uint16_t* W, const float* x, int n, int k, int T, float alpha, float* y, cudaStream_t s) {
@@ -4759,14 +5156,14 @@ static bool gemv_f32_pair_t(const TW* W0, int n0, float* y0, const TW* W1, int n
     const int bx = xc ? (int) cdiv(k / 4, kThreads) : 0;
     if (x_copied != nullptr) *x_copied = xc;
     if (T == 1)
-        gemv_f32_pair_kernel<TW><<<b0 + b1 + bx, kThreads, 0, s>>>(W0, n0, y0, W1, n1, y1, x, k, xc ? xdst : nullptr,
-                                                                   xpitch);
+        raw_launch(gemv_f32_pair_kernel<TW>, b0 + b1 + bx, kThreads, 0, s, W0, n0, y0, W1, n1, y1, x, k,
+                   xc ? xdst : nullptr, xpitch);
     else if (router_rows_env() == 0 || router_rows_env() == 2)   // (DS4_ROUTER_ROWS 2 / 0: T <= kWin here)
-        gemv_f32_pair_tok_kernel<TW><<<dim3(b0 + b1 + bx, T), kThreads, 0, s>>>(W0, n0, y0, W1, n1, y1, x, k, ldy,
-                                                                                xc ? xdst : nullptr, xpitch);
+        raw_launch(gemv_f32_pair_tok_kernel<TW>, dim3(b0 + b1 + bx, T), kThreads, 0, s, W0, n0, y0, W1, n1, y1, x, k,
+                   ldy, xc ? xdst : nullptr, xpitch);
     else   // (=2, a window's rows)
-        gemv_f32_pair_rows_kernel<TW><<<dim3(b0 + b1, cdiv(T, kGemvT)), kThreads, 0, s>>>(W0, n0, y0, W1, n1, y1, x, k,
-                                                                                          T, ldy);
+        raw_launch(gemv_f32_pair_rows_kernel<TW>, dim3(b0 + b1, cdiv(T, kGemvT)), kThreads, 0, s, W0, n0, y0, W1, n1,
+                   y1, x, k, T, ldy);
     return cudaGetLastError() == cudaSuccess;
 }
 template <typename TW>
@@ -4810,17 +5207,48 @@ bool gemv_f32_pair(GateW W0, int n0, float* y0, GateW W1, int n1, float* y1, con
 
 void route(const float* logits, const float* bias, int n, int k, int T, float route_scale, int* idx, float* w,
            cudaStream_t s, const float* bias_vl, const VlBits* vl) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the host-routed path's, too - it never runs under graphs, the mark costs nothing)
     static const VlBits none = {};
     pdl_launch(route_kernel, T, 512, 0, s, logits, bias, n, k, route_scale, idx, w, vl != nullptr ? bias_vl : nullptr,
                vl != nullptr ? *vl : none);
 }
 
+__global__ void __launch_bounds__(kThreads) swiglu_f16_io_kernel(const uint16_t* __restrict__ g,
+                                                                 const uint16_t* __restrict__ u, int n, float lim,
+                                                                 uint16_t* __restrict__ h) {
+    pdl_wait();
+    pdl_trigger();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float gv = __half2float(__ushort_as_half(g[i])), uv = __half2float(__ushort_as_half(u[i]));
+    if (lim > 0.0f) {
+        gv = fminf(gv, lim);
+        uv = fminf(fmaxf(uv, -lim), lim);
+    }
+    h[i] = __half_as_ushort(__float2half_rn(gv / (1.0f + expf(-gv)) * uv));
+}
+__global__ void __launch_bounds__(kThreads) bf16_to_f16_kernel(const uint16_t* __restrict__ src,
+                                                               uint16_t* __restrict__ dst, size_t n) {
+    pdl_wait();
+    pdl_trigger();
+    for (size_t i = (size_t) blockIdx.x * kThreads + threadIdx.x; i < n; i += (size_t) gridDim.x * kThreads)
+        dst[i] = __half_as_ushort(__float2half_rn(bf16f(src[i])));
+}
 void swiglu(const float* g, const float* u, int n, float lim, float* h, cudaStream_t s) {
     if (n > 0) pdl_launch(swiglu_kernel, cdiv(n, kThreads), kThreads, 0, s, g, u, n, lim, h);
 }
+void swiglu_f16_io(const uint16_t* g, const uint16_t* u, int n, float lim, uint16_t* h, cudaStream_t s) {
+    if (n > 0) pdl_launch(swiglu_f16_io_kernel, cdiv(n, kThreads), kThreads, 0, s, g, u, n, lim, h);
+}
+void bf16_to_f16(const uint16_t* src, uint16_t* dst, size_t n, cudaStream_t s) {
+    if (n > 0) {
+        const unsigned blocks = (unsigned) std::min<size_t>(65535, (n + kThreads - 1) / kThreads);
+        pdl_launch(bf16_to_f16_kernel, blocks, kThreads, 0, s, src, dst, n);
+    }
+}
 bool swiglu_q8(const float* g, const float* u, int n, float lim, float* h, int8_t* q, float* qd, cudaStream_t s) {
     if (n % 32 != 0 || q == nullptr || qd == nullptr) return false;
-    if (n > 0) swiglu_q8_kernel<<<cdiv(n, kThreads), kThreads, 0, s>>>(g, u, n, lim, h, q, qd);
+    if (n > 0) raw_launch(swiglu_q8_kernel, cdiv(n, kThreads), kThreads, 0, s, g, u, n, lim, h, q, qd);
     return true;
 }
 bool copy_regions(const CopyRegions& r, cudaStream_t s) {
@@ -4831,18 +5259,20 @@ bool copy_regions(const CopyRegions& r, cudaStream_t s) {
         most = std::max(most, r.bytes[k] / 4);
     }
     const unsigned bx = (unsigned) std::max<size_t>(1, std::min<size_t>(64, (most + kThreads - 1) / kThreads));
-    copy_regions_kernel<<<dim3(bx, (unsigned) r.n), kThreads, 0, s>>>(r);
+    raw_launch(copy_regions_kernel, dim3(bx, (unsigned) r.n), kThreads, 0, s, r);
     return true;
 }
 
 void compress_win(const float* kv, const float* score, float* kv_state, float* score_state, int ratio, int p0, int T,
                   int d, const float* w, float eps, float* latent, cudaStream_t s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: p0 - the compressor's window position)
     pdl_launch(compress_kernel, 1, 512, 0, s, kv, score, kv_state, score_state, ratio, p0, T, d, w, eps, latent);
 }
 
 void index_score(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
                  int cand_stride, int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s,
                  int kfmt, bool tc) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: lim - the rows the query sees - and the grid its length sets)
     if (hd != 128 || heads > 32 || (kfmt != kKvFp4p && kfmt != kKvBf16)) {
         std::fprintf(stderr, "ds4 index_score: %d heads of %d (keys %d) not covered\n", heads, hd, kfmt);
         return;
@@ -4960,11 +5390,11 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
 #endif
     const size_t smem = (size_t) (heads * hd + heads) * sizeof(float);
     if (kfmt == kKvFp4p)
-        pdl_launch(index_score_kernel<128, kKvFp4p>, grid, kThreads, smem, s, q, w, (const uint8_t*) k, nullptr, heads,
-                   n, cand, cand_stride, blk, lim, out, out_stride);
+        pdl_launch(index_score_kernel<128, kKvFp4p>, grid, kThreads, smem, s, q, w, (const uint8_t*) k, KeyRows{}, 0,
+                   heads, n, cand, cand_stride, blk, lim, out, out_stride);
     else
-        pdl_launch(index_score_kernel<128, kKvBf16>, grid, kThreads, smem, s, q, w, (const uint8_t*) k, nullptr, heads,
-                   n, cand, cand_stride, blk, lim, out, out_stride);
+        pdl_launch(index_score_kernel<128, kKvBf16>, grid, kThreads, smem, s, q, w, (const uint8_t*) k, KeyRows{}, 0,
+                   heads, n, cand, cand_stride, blk, lim, out, out_stride);
 }
 
 // whether the tensor cores' index_score kernel is on here (its one base the rows variant does not take)
@@ -4981,15 +5411,15 @@ bool index_rows_ok() {
     return !tc_ok;
 }
 
-// index_score over the rows of several conversations (k_row[t] that row's conversation's keys, null: k's) - the
+// index_score over the rows of several conversations (k_rows.p[t] that row's conversation's keys) - the
 // portable kernel only, the same launches index_score's, each row's picks its per-run call's.  false: the tensor
 // cores' kernel on (its one base), or the shapes not covered - the caller its per-run calls
-bool index_score_rows(const float* q, const float* w, const void* const* k_row, int heads, int hd, int T, int n,
+bool index_score_rows(const float* q, const float* w, const KeyRows& k_rows, int heads, int hd, int T, int n,
                       const int* cand, int cand_stride, int blk, const Rows& lim, float* out, long long out_stride,
                       cudaStream_t s, int kfmt) {
-    if (hd != 128 || heads > 32 || (kfmt != kKvFp4p && kfmt != kKvBf16) || k_row == nullptr) {
-        std::fprintf(stderr, "ds4 index_score_rows: %d heads of %d (keys %d, rows %p) not covered\n", heads, hd, kfmt,
-                     (const void*) k_row);
+    if (hd != 128 || heads > 32 || (kfmt != kKvFp4p && kfmt != kKvBf16)) {
+        std::fprintf(stderr, "ds4 index_score_rows: %d heads of %d (keys %d) not covered\n", heads, hd,
+                     kfmt);
         return false;
     }
     if (n <= 0 || T < 1 || T > kWin) return false;
@@ -4998,15 +5428,16 @@ bool index_score_rows(const float* q, const float* w, const void* const* k_row, 
     const dim3 grid(cdiv(n, kThreads), T);
     if (kfmt == kKvFp4p)
         pdl_launch(index_score_kernel<128, kKvFp4p>, grid, kThreads, smem, s, q, w, nullptr,
-                   (const uint8_t* const*) k_row, heads, n, cand, cand_stride, blk, lim, out, out_stride);
+                   k_rows, 1, heads, n, cand, cand_stride, blk, lim, out, out_stride);
     else
         pdl_launch(index_score_kernel<128, kKvBf16>, grid, kThreads, smem, s, q, w, nullptr,
-                   (const uint8_t* const*) k_row, heads, n, cand, cand_stride, blk, lim, out, out_stride);
+                   k_rows, 1, heads, n, cand, cand_stride, blk, lim, out, out_stride);
     return true;
 }
 
 void topk(const float* vals, long long stride, int T, const Rows& r, const int* cand, int cand_stride, int blk,
           int* out, int out_stride, cudaStream_t s, const TopkScratch* sc) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: r - the rows the query sees - and the grid its length sets)
     if (sc != nullptr && T <= sc->T) {   // (a few long rows: spread over segments)
         int nmax = 0, kmax = 0;
         for (int t = 0; t < T; ++t) {
@@ -5047,6 +5478,7 @@ void topk(const float* vals, long long stride, int T, const Rows& r, const int* 
 
 void cand_blocks(const float* score, long long stride, int T, const Rows& r, int blk, float* bm, long long bm_stride,
                  int* out, int out_stride, cudaStream_t s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: r - the blocks the query sees)
     int nb_max = 1;
     Rows rb = r;
     if (r.gen != 0) {   // (a chunk: the widest query's blocks, made on the device per query)
@@ -5426,9 +5858,14 @@ bool attn_few(int T, int sel_stride, const AttnScratch* scr) {
     return T <= kAttnScratchT && attn_scr_fits(T, sel_stride, scr);
 }
 
+bool sparse_attn_wmma_ready(int heads, int d) {
+    return d == 512 && heads > 0 && (heads % 16) == 0 && attn_wmma_now();
+}
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
-                 int ckv_fmt, int heads_per_block, const AttnScratch* scr, const Finish* fin, bool* fin_done) {
+                 int ckv_fmt, int heads_per_block, const AttnScratch* scr, const Finish* fin, bool* fin_done,
+                 const uint16_t* q16) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: a - the window's rows, its first window row and its selection's count)
     if (fin_done != nullptr) *fin_done = false;
     if (d != 512 || (ckv_fmt != kKvFp4 && ckv_fmt != kKvBf16)) {
         std::fprintf(stderr, "ds4 sparse_attn: head dim %d (rows %d) not covered\n", d, ckv_fmt);
@@ -5443,13 +5880,33 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
         static_assert(kThreads == 256, "the WMMA kernel's softmax: a thread a (head, row) of 16 x 16");
         if (attn_wmma_now() && heads % 16 == 0) {
             const int mode = attn_wmma_mode(heads, T);
+            static const bool single_bf16 = kern_prompt_fast("DS4_ATTN_BF16");
+            const bool use_sbf16 = single_bf16 && T >= kAttnShareT;
+            const bool fuse_fin = mode == 4 && fin != nullptr && fin->dst != nullptr && fin->dst_f16 != 0 &&
+                                  fin->dst_stride == d && fin->w == nullptr && fin->pdst == nullptr &&
+                                  fin->q8 == nullptr && fin->quant == 1 && fin->inverse == 1 && fin->pos_step == 1 &&
+                                  (fin->dst_og == 0 || (heads % fin->dst_og) == 0);
+            uint16_t* const o16 = fuse_fin ? fin->dst : nullptr;
+            const int fin_rd = fuse_fin ? fin->rd : 0;
+            const int fin_pos = fuse_fin ? fin->pos : 0;
+            const float* const fin_freqs = fuse_fin ? fin->freqs : nullptr;
+            const int fin_og = fuse_fin ? fin->dst_og : 0;
             auto go = [&](auto kern, int g) {
                 pdl_launch(kern, dim3(heads / (16 * g), T), kThreads * g, 0, s, q, win, (const uint8_t*) ckv, sel, sel_stride, a,
-                           sink, heads, scale, out);
+                           sink, heads, scale, out, q16, o16, fin_rd, fin_pos, fin_freqs, fin_og);
             };
-            if (mode == 4) go(sparse_attn_wmma_kernel<4, 8>, 4);
-            else if (mode == 1) go(sparse_attn_wmma_kernel<1, 8>, 1);
-            else go(sparse_attn_wmma_kernel<1, 0>, 1);
+            if (use_sbf16) {
+                if (mode == 4 && fuse_fin) go(sparse_attn_wmma_kernel<4, 8, true, true>, 4);
+                else if (mode == 4) go(sparse_attn_wmma_kernel<4, 8, true, false>, 4);
+                else if (mode == 1) go(sparse_attn_wmma_kernel<1, 8, true, false>, 1);
+                else go(sparse_attn_wmma_kernel<1, 0, true, false>, 1);
+            } else {
+                if (mode == 4 && fuse_fin) go(sparse_attn_wmma_kernel<4, 8, false, true>, 4);
+                else if (mode == 4) go(sparse_attn_wmma_kernel<4, 8, false, false>, 4);
+                else if (mode == 1) go(sparse_attn_wmma_kernel<1, 8, false, false>, 1);
+                else go(sparse_attn_wmma_kernel<1, 0, false, false>, 1);
+            }
+            if (fuse_fin && fin_done != nullptr) *fin_done = true;
             return;
         }
 #if !defined(MAYA_USE_HIP)
@@ -5534,6 +5991,7 @@ bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, con
 }
 
 void ring_to_ext(const uint8_t* ring, uint16_t* ext, int64_t p0, int n, int d, cudaStream_t s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: p0 - the ring row the window starts at)
     pdl_launch(ring_to_ext_kernel, n, kThreads, 0, s, ring, ext, (long long) p0, n, d);
 }
 void ring_to_ext_runs(const RingRuns& r, uint16_t* ext, int n, int d, cudaStream_t s) {
@@ -5550,6 +6008,7 @@ void ext_to_ring_runs(const RingRuns& r, const uint16_t* ext, int n, int d, cuda
 }
 bool kv_rows(uint8_t* ring, uint16_t* ext, int64_t p0, int n, int d, float* x, int T, int len, long long stride,
              const Finish& f, uint8_t* backup, cudaStream_t s, float* qx, int nq, long long qstride, const Finish* fq) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: p0 - the window's position - f.pos and the q rotation it folds)
     if (d % 32 != 0 || T < 1 || T > n || len > kFinMax * kThreads || f.pdst != nullptr || f.q8 != nullptr || f.vpp < 1)
         return false;
     if (qx != nullptr && (fq == nullptr || nq < 1 || fq->pdst != nullptr || fq->q8 != nullptr || fq->vpp < 1)) return false;
@@ -5558,6 +6017,7 @@ bool kv_rows(uint8_t* ring, uint16_t* ext, int64_t p0, int n, int d, float* x, i
     return true;
 }
 void ext_to_ring(const uint16_t* ext, uint8_t* ring, int64_t p0, int n, int T, int d, cudaStream_t s, uint8_t* backup) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: p0 - the ring rows the window writes)
     if (d % 32 != 0) {
         std::fprintf(stderr, "ds4 ext_to_ring: row of %d not covered\n", d);
         return;
@@ -5639,6 +6099,7 @@ void combine(const float* ed, const float* cpu, const float* sh, const Combine& 
 }
 
 void xfer_put(const Xfer& x, unsigned* flag, unsigned seq, unsigned* cnt, cudaStream_t s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the hand-off's sequence and its arrival count)
     const size_t total = xfer_units(x);
     const int blocks = (int) std::max<size_t>(1, std::min<size_t>(64, (total + kThreads - 1) / kThreads));
     pdl_launch(xfer_put_kernel, blocks, kThreads, 0, s, x, flag, seq, cnt);
@@ -5661,14 +6122,17 @@ void win_submit(cudaStream_t s) {
 #endif
 }
 void xfer_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the hand-off's sequence)
     const size_t total = xfer_units(x);
     const int blocks = (int) std::max<size_t>(1, std::min<size_t>(64, (total + kThreads - 1) / kThreads));
     pdl_launch(xfer_get_kernel, blocks, kThreads, 0, s, x, flag, seq);
 }
 void wait_flags(const unsigned* flags, int n, int stride, unsigned seq, cudaStream_t s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the flags' sequences)
     if (n > 0) pdl_launch(wait_flags_kernel, 1, 32, 0, s, flags, n, stride, seq);
 }
 void set_flag(unsigned* flag, unsigned v, cudaStream_t s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the flag's value)
     pdl_launch(set_flag_kernel, 1, 1, 0, s, flag, v);
     win_submit(s);   // (the writer on another GPU waits for this acknowledgement before its next put - #384)
 }
@@ -5677,29 +6141,35 @@ void tab_set(const unsigned long long* pairs, int n, cudaStream_t s) {
 }
 bool allreduce_post(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s,
                     const HcPost& hp) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the collective's sequence and its slot)
     if (a.nm == 2 && a.ar2 > 0 && a.pflags != nullptr && hp.res != nullptr && hp.out != nullptr && hp.dim > 0 &&
         hp.dim % 4 == 0 && hp.hc >= 1 && hp.hc <= 8 && n % hp.dim == 0) {
         const int slot = (int) (seq % (unsigned) a.slots);
         const int n4 = n / 4;
         const int blocks = std::max(1, std::min(kAr2Blocks, cdiv(n4, kThreads)));
         if (a.ar2 == 2)
-            ar2_kernel<true, true><<<blocks, kThreads, 0, s>>>(x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq, hp);
+            raw_launch(ar2_kernel<true, true>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot,
+                       a.slots, seq, hp);
         else
-            ar2_kernel<false, true><<<blocks, kThreads, 0, s>>>(x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq, hp);
+            raw_launch(ar2_kernel<false, true>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot,
+                       a.slots, seq, hp);
         return true;
     }
     allreduce(x, n, a, mi, seq, cnt, s);
     return false;
 }
 void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the collective's sequence and its slot)
     const int slot = (int) (seq % (unsigned) a.slots);
     if (a.nm == 2 && a.ar2 > 0 && a.pflags != nullptr) {   // (DS4_AR2: the put and the sums in one pipelined launch)
         const int n4 = n / 4;
         const int blocks = std::max(1, std::min(kAr2Blocks, cdiv(n4, kThreads)));
         if (a.ar2 == 2)
-            ar2_kernel<true><<<blocks, kThreads, 0, s>>>(x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq);
-        else
-            ar2_kernel<false><<<blocks, kThreads, 0, s>>>(x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq);
+            raw_launch(ar2_kernel<true>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot,
+                       a.slots, seq, HcPost());   // (the kernel's defaulted tail, spelled out: a function pointer
+        else   //  carries no defaults, and the hook needs the count the kernel itself takes)
+            raw_launch(ar2_kernel<false>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot,
+                       a.slots, seq, HcPost());
         return;
     }
     if (a.nm > 2 && a.sums != nullptr && a.bflags != nullptr) {   // (the reduce-scatter: ar_rs_kernel)

@@ -391,15 +391,15 @@ class Picker(unittest.TestCase):
             got = self.rows()
         self.assertNotIn("Hy4-Flash", got["rows"])
         self.assertEqual(got["rows"][0], "Qwen4-35B-A3B")            # (FITQ live: Qwen4 first and recommended)
-        self.assertEqual(got["rows"][-4:], ["Qwen-3.8-Flash-Next", "Ling-3.2-air", "Inkling 2 Small",
-                                            "Inkling 2 Mini"])       # (Inkling-2-Mini's preview the last row)
+        self.assertEqual(got["rows"][-5:], ["Qwen-3.8-Flash-Next", "Ling-3.2-air", "NemoChonk Nano 95B-A7B",
+                                            "Inkling 2 Small", "Inkling 2 Mini"])       # (Inkling-2-Mini's preview the last row)
         self.assertEqual(got["family"], "qwen4moe")
         with patch.object(maya, "qwen4_fitq_runs_here", return_value=False):
             self.assertEqual(self.rows()["family"], "glm")
 
     def test_listed_once_published(self):
         got = self.rows(man=manifest())
-        self.assertEqual(got["rows"][-4:], ["Hy4-Flash", "Ling-3.2-air", "Inkling 2 Small", "Inkling 2 Mini"])
+        self.assertEqual(got["rows"][-5:], ["Hy4-Flash", "Ling-3.2-air", "NemoChonk Nano 95B-A7B", "Inkling 2 Small", "Inkling 2 Mini"])
         about = got["about"]["Hy4-Flash"]
         for part in ("Tencent's Hy4-flash", "Hy4-Flash-Maya-XS (108 GB)", "NVIDIA from V100 on", "Linux or Windows",
                      "pictures (its vision tower", "thinking High or Off", "tool calls", "Tencent's own Q4_K_M (AngelSlim",
@@ -417,7 +417,7 @@ class Picker(unittest.TestCase):
     def test_the_setup_before(self):
         prev = {"exe": "/b/maya-hy4", "args": ["--pack", "/p"], "installer": {"family": "hy4"}}
         got = self.rows(prev=prev)                                    # (set up from a folder before the upload)
-        self.assertEqual((got["rows"][-4], got["family"]), ("Hy4-Flash", "hy4"))
+        self.assertEqual((got["rows"][-5], got["family"]), ("Hy4-Flash", "hy4"))
 
     def test_named(self):
         self.assertEqual(maya.choose_family(args(model=maya.HY4), {}), "hy4")
@@ -1691,19 +1691,21 @@ class Drafts(unittest.TestCase):
                       patch.object(maya, "cuda_room_bytes",
                                    return_value={f"0000:0{i + 1}:00.0": room for i in range(gpus)})):
                 st.enter_context(p)
-        with st, with_manifest(man), patch.object(maya, "ROOT", root), patch.object(maya, "fail", fail), \
-                patch.object(maya, "hy4_dfly2_gib", gib_f), \
-                patch.object(maya, "step", lambda *a: None), patch.object(maya, "say", lambda *a: said.extend(a)), \
-                patch.object(maya, "ok", said.append), patch.object(maya, "warn", said.append), \
-                patch.object(maya, "check_pc", lambda a, fam: pc), \
-                patch.object(maya, "gpu_used_mib", return_value={i: used for i in range(gpus)}), \
-                patch.object(maya, "choose", choose or (lambda q, i, o, default, yes, *r: default)), \
-                patch.object(maya, "mem_gb", return_value=(64.0, 60.0)), \
-                patch.object(maya, "tools_step", lambda a: Path("llama")), \
-                patch.object(maya, "build_step", lambda a, pc, llama, target: {"lib_dirs": []}), \
-                patch.object(maya, "rotational", return_value=False), patch.object(maya, "configs", return_value=[]), \
-                patch.object(maya, "run", run), patch.object(maya, "write_run_script", lambda p, port: "run"), \
-                patch.object(maya, "hy4_mtp_gib", lambda chunk=1024: 3.95),                 patch.object(maya, "offer_download", offer):
+        for p in (with_manifest(man), patch.object(maya, "ROOT", root), patch.object(maya, "fail", fail),
+                  patch.object(maya, "hy4_dfly2_gib", gib_f),
+                  patch.object(maya, "step", lambda *a: None), patch.object(maya, "say", lambda *a: said.extend(a)),
+                  patch.object(maya, "ok", said.append), patch.object(maya, "warn", said.append),
+                  patch.object(maya, "check_pc", lambda a, fam: pc),
+                  patch.object(maya, "gpu_used_mib", return_value={i: used for i in range(gpus)}),
+                  patch.object(maya, "choose", choose or (lambda q, i, o, default, yes, *r: default)),
+                  patch.object(maya, "mem_gb", return_value=(64.0, 60.0)),
+                  patch.object(maya, "tools_step", lambda a: Path("llama")),
+                  patch.object(maya, "build_step", lambda a, pc, llama, target: {"lib_dirs": []}),
+                  patch.object(maya, "rotational", return_value=False), patch.object(maya, "configs", return_value=[]),
+                  patch.object(maya, "run", run), patch.object(maya, "write_run_script", lambda p, port: "run"),
+                  patch.object(maya, "hy4_mtp_gib", lambda chunk=1024: 3.95), patch.object(maya, "offer_download", offer)):
+            st.enter_context(p)
+        with st:
             a = args(model="hy4-flash-maya-xs", model_dir=str(d), no_vision=True, **({"yes": False} if choose else {}),
                      **kw)
             maya.model_option(a)
@@ -2405,12 +2407,13 @@ class Names(unittest.TestCase):
 
         def pick(title, intro, opts, default, yes, *x):
             rows.extend(opts)
-            return len(opts) - 4                       # (Hy4-flash's row: before Ling-3.2-air's and Inkling 2's two)
+            return len(opts) - 5                       # (Hy4-flash's row: before Ling-3.2-air's, NemoChonk's and Inkling 2's two)
         a = type("A", (), {"model": None, "gguf_dir": None, "draft": None, "model_dir": None, "yes": True})()
         with patch.object(maya, "choose", pick), patch.object(maya.S, "gpus", return_value=[]):
             self.assertEqual(maya.choose_family(a, {}), "hy4")
-        self.assertEqual(len(rows), len(maya.FAMILIES) + 4)   # (GLM-5.3 (744B): a row of the "glm" family; Ling-3.2-air's row, there once a size can be downloaded; Inkling-2-Small's, of the "ik2" family; Qwen4-35B-A3B's, its download list published)
-        label, note, about = rows[-4]
+        self.assertEqual(len(rows), len(maya.FAMILIES) + 6)   # (GLM-5.3 (744B): a row of the "glm" family; Ling-3.2-air's row, there once a size can be downloaded; NemoChonk's row, its download list published; Inkling-2-Small's, of the "ik2" family; Qwen4-35B-A3B's, its download list published; DeepSeek-V4.1-Flash-1214's, of the "deepseek" family, its files pinned)
+        self.assertIn(maya.DS4_1214, [r[0] for r in rows])
+        label, note, about = rows[-5]
         self.assertEqual(label, "Hy4-Flash")
         self.assertIn("Q4_K_M", about)
         self.assertIn("pictures", about)
