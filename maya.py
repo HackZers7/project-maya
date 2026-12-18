@@ -1861,6 +1861,27 @@ INTEL_GLM_ENV = {"MAYA_GLM_NO_MTP": "1", "MAYA_GLM_NO_SPEC": "1",          # (no
 # (the Arc card through Level Zero, the programs the driver compiled kept between starts, its memory read: as
 #  Inkling's Intel config)
 INTEL_RUNTIME_ENV = {"ONEAPI_DEVICE_SELECTOR": "level_zero:gpu", "SYCL_CACHE_PERSISTENT": "1", "ZES_ENABLE_SYSMAN": "1"}
+# Level Zero immediate command lists on Linux/WSL2: +12% 2K prefill on Arc B580 (364.8 -> 408.6 tok/s), zero parity
+# change. Set only on Linux/WSL2 SYCL spawns when the user has not already set the variable; Windows is left untouched.
+INTEL_LINUX_L0_ENV = {
+    "UR_L0_USE_IMMEDIATE_COMMANDLISTS": "1",
+    "SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS": "1",
+}
+
+
+def apply_intel_linux_sycl_env(env: dict, cfg: dict | None = None, backend: str | None = None) -> dict:
+    """Default Level Zero immediate command lists for Linux/WSL2 SYCL spawns when the user has not set them."""
+    if not sys.platform.startswith("linux"):
+        return env
+    be = backend if backend is not None else ((cfg or {}).get("backend") or "")
+    args = (cfg or {}).get("args") or []
+    is_sycl = be in ("intel", "sycl") or ("--backend" in args[:-1] and args[args.index("--backend") + 1] == "sycl")
+    if is_sycl:
+        cfg_env = (cfg or {}).get("env") or {}
+        for k, v in INTEL_LINUX_L0_ENV.items():
+            if k not in cfg_env:
+                env.setdefault(k, v)
+    return env
 INTEL_GLM_DISK_SPARE_GB = 60                       # (kept free beside a download's files)
 INTEL_GLM_HELD = "maya (Intel): the model is held:"   # (the engine's start line: GiB in VRAM / in RAM / read from the drive)
 INTEL_GLM_QUESTION = "What is 2 + 2? Answer with the number only."   # (a setup's first start asks it once)
@@ -6012,12 +6033,15 @@ ABLATE_DIRECTIONS = {"glm": ("GLM-5.3-Flash", "peasantsmith/GLM-5.3-Flash-Maya-G
                      "deepseek-1214": ("DeepSeek-V4.1-Flash-1214", "peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF"),
                      "minimax": ("MiniMax-M3.1-Flash", "peasantsmith/MiniMax-M3.1-Flash-Maya-GGUF"),
                      "ik2": ("Inkling-2-Mini", "peasantsmith/Inkling-2-Mini-Maya-GGUF"),
-                     "qwen4moe": ("Qwen4-35B-A3B", "peasantsmith/Qwen4-35B-A3B-Maya-GGUF")}
+                     "qwen4moe": ("Qwen4-35B-A3B", "peasantsmith/Qwen4-35B-A3B-Maya-GGUF"),
+                     "nemochonk": ("NemoChonk-Nano-95B-A7B-Preview",
+                                   "peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF")}
 ABLATE_DIR = "refusal-directions"
-# A direction file's name on the Hub where it is not its local name: DeepSeek-V4.1-Flash-1214's is stored as .bin (the
-# same bytes, a GGUF by content) so the Hub's model box keeps describing the model, not the control vector (the owner's
-# Hub rule, 15 Dec 2026); saved locally as <model>-refusal-direction.gguf like every other.  The older repos keep .gguf
-ABLATE_HUB_NAMES = {"deepseek-1214": "DeepSeek-V4.1-Flash-1214-refusal-direction.bin"}
+# A direction file's name on the Hub where it is not its local name: DeepSeek-V4.1-Flash-1214's and NemoChonk's are
+# stored as .bin (the same bytes, a GGUF by content) so the Hub's model box keeps describing the model, not the control
+# vector (the owner's Hub rule, 15 Dec 2026); saved locally as <model>-refusal-direction.gguf like every other.
+ABLATE_HUB_NAMES = {"deepseek-1214": "DeepSeek-V4.1-Flash-1214-refusal-direction.bin",
+                    "nemochonk": "NemoChonk-Nano-95B-A7B-Preview-refusal-direction.bin"}
 ABLATE_MAX_BYTES = 1 << 20
 
 
@@ -6076,7 +6100,8 @@ def fetch_ablate_direction(key: str, models: Path) -> Path | None:
     return None
 
 
-ABLATE_MANIFESTS = {"ik2": IK2_MANIFEST, "qwen4moe": Q4S.MANIFEST, "deepseek-1214": DS4_1214_MANIFEST}
+ABLATE_MANIFESTS = {"ik2": IK2_MANIFEST, "qwen4moe": Q4S.MANIFEST, "deepseek-1214": DS4_1214_MANIFEST,
+                    "nemochonk": NEMOCHONK_MANIFEST}
 
 
 def ablate_pin(key: str, name: str):
@@ -8717,6 +8742,7 @@ def server_command(cfg_path: Path, a) -> tuple:
             "log": cfg.get("log"), "key": (key or "").split(",")[0],      # (its dashboard reads /metrics with it)
             "gpus": [int(g) for g in gpus if g.strip().isdigit()]}         # (its load: one part each, in this order)
     env = dict(os.environ, MAYA_RESTART_ON_UPDATE="1")  # (the dashboard may update Maya)
+    apply_intel_linux_sycl_env(env, cfg)                # (Linux/WSL2 SYCL: immediate command lists unless user set)
     retired = Q.retired_notice(cfg)
     if S.UI is not None:                               # (the setup's screen shows the same in its card, and reads
         env["PYTHONUNBUFFERED"] = "1"                  # the server's output from a pipe)
@@ -16278,7 +16304,9 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
         if mmproj is not None:
             ok(f"vision file ready: {mmproj.name} ({mmproj.stat().st_size / 1e9:.2f} GB)")
 
-    return write_config_nemochonk(a, pc, meta, gguf, tok, ctx, kv, drafting, models_root, d, mmproj, prev, key)
+    cfg_path = write_config_nemochonk(a, pc, meta, gguf, tok, ctx, kv, drafting, models_root, d, mmproj, prev, key)
+    ablate_step(cfg_path, "nemochonk", models_root, a)
+    return cfg_path
 
 
 QWEN4_HIDDEN = 2048   # Qwen4-35B-A3B's hidden size: the size of its refusal direction

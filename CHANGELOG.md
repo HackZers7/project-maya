@@ -18,6 +18,57 @@ Hy4-Flash on a two-GPU layer split now runs the pipelined prompt prefill (`HY4_P
 - **Updated to upstream v1.2.8** (61 commits since v1.2.5: Qwen4-35B-A3B's faster decode on wider quants (`MAYA_Q4_GPU_MOE_WIDE`, on by default), Volta/Turing (`sm_70` / `sm_75`) drafting parity, unified GPU capability probing, the multi-GPU layer split with setup's automatic selection, the updated Q8_0 MTP drafter, the four ISTA-DASLab GSQ-RCO quants, pictures on the GPU backends, and the Windows NVIDIA/Intel and AMD fixes). Carried onto it: the GLM-5.3-Flash ablation patch (STRATA_GLM_ABLATE, byte-identical to alesha-pro's glm-ablate source, all 56 hook sites) and the local server features (the hot swap, load-options, `HY4_PP` with the vision tower, `MAYA_START_UNLOADED`, `MAYA_MANAGE_ALLOW`).
 - **Updated to upstream v1.2.12** (47 community pull requests since v1.2.8: Inkling 2 Small's AMD Gorgon Halo + RX 7900 XTX multi-GPU split and faster Inkling 2 Mini on the Gorgon Halo, GLM-5.3-Flash's Volta (`sm_70`) speed-ups with automatic 3-GPU tensor parallelism when drafting is off and DFlash2 solo drafting under `--parallel`, faster Qwen4-35B-A3B FITQ on Intel Arc WSL2 and the NVIDIA Pascal long-context decode-drop fix, DeepSeek-V4.1-Flash's faster CPU-lane and batched BF16 decode with broader x86-64 CPU tiers, Hy4-Flash's and MiniMax-M3.1's opt-in controls, the server's answer-reuse and loop-guard memoization switches, and `MAYA_IDLE_UNLOAD_S`). Carried onto it: the GLM-5.3-Flash ablation patch (STRATA_GLM_ABLATE, all 56 hook sites, byte-identical to alesha-pro's glm-ablate source) and the local server features (the hot swap, load-options, `MAYA_START_UNLOADED`, `MAYA_MANAGE_ALLOW`).
 - **Updated to upstream v1.2.24** (427 commits since v1.2.12: Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) on its own native `maya-nemochonk` engine across NVIDIA, AMD and Intel, DeepSeek-V4.1-Flash-1214 and AMD Gorgon Halo speed-ups, Qwen4-35B-A3B automatic multi-GPU and faster cold starts, plus `MAYA_NO_OPEN`). Carried onto it: the GLM-5.3-Flash ablation patch (STRATA_GLM_ABLATE, all 56 hook sites, byte-identical to alesha-pro's glm-ablate source) and the local server features (the hot swap, load-options, `MAYA_START_UNLOADED`, `MAYA_MANAGE_ALLOW`).
+- **Updated to upstream v1.2.27** (19 commits since v1.2.24: Mistral 5 Nano Maya-M (`IQ3_S`, 45.9 GB) and Maya-S (`IQ2_M`, 38.6 GB single file), opt-in refusal ablation for Mistral 5 Nano, Intel Arc Linux/WSL2 speed-ups with Level Zero immediate command lists on by default, and fixes for 3-GPU tensor parallelism on Maya-M and the Windows Intel Arc / MSVC CUDA builds). Carried onto it: the GLM-5.3-Flash ablation patch (STRATA_GLM_ABLATE, all 56 hook sites, byte-identical to alesha-pro's glm-ablate source) and the local server features (the hot swap, load-options, `MAYA_START_UNLOADED`, `MAYA_MANAGE_ALLOW`).
+
+## v1.2.27 - 2026-12-18
+
+Enabled Intel Level Zero immediate command lists by default when starting Intel Arc (SYCL) engines on Linux and WSL2, and restored the Intel Arc (SYCL) build on Windows. Windows, NVIDIA (CUDA), AMD (HIP), and CPU runtime launches are unchanged.
+
+### Intel Arc (Linux / WSL2) launcher update
+- **Immediate command lists enabled out of the box on Linux / WSL2:** `maya.py` and `serve/server.py` now set `UR_L0_USE_IMMEDIATE_COMMANDLISTS=1` and `SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS=1` automatically on Linux / WSL2 SYCL spawns unless already set in your shell environment or config.
+- **Measured with the default launcher on Mistral 5 Nano · Maya-L (`60.0 GB`, Arc B580 12 GB + 64 GB host RAM, 56 GiB WSL2 memory, model on Linux ext4):** `28.1 tok/s` plain / `31.3 tok/s` with MTP and `392 tok/s` 2K prompt (requires raising the WSL2 memory limit in `%UserProfile%\.wslconfig`, e.g. `memory=56GB`, and storing the model on the Linux ext4 disk `~/maya-models`).
+
+### Fixes
+- **Fixed:** Intel Arc on Windows builds again (v1.2.26).
+
+## v1.2.26 - 2026-12-18
+
+Added **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) · Maya-S** (`IQ2_M`, `38.6 GB` single GGUF file with built-in MTP) to setup and the Models page (`--setup --model nemochonk-maya-s`), opt-in refusal ablation for Mistral 5 Nano (Maya-L, Maya-M, and Maya-S), major Linux / WSL2 Intel Arc speed-ups on Maya-L, and a fix for 3-GPU tensor-parallel startup on Maya-M. Maya-L stays the default where it fits; all other models are unchanged from v1.2.25.
+
+### Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) · Maya-S
+- **Compact single-file quant:** `38.6 GB` (`36.0 GiB`) in a single GGUF file (`IQ2_M` routed experts, `Q8_0` dense weights, inline MTP) at [peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF), sharing the same `3.34 GB` BF16 vision projector (`vision/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf`) with Maya-L and Maya-M. Held-out KL divergence against Maya-L: **`0.0444`** (80 held-out sequences, 121K own tokens across 15 categories).
+- **Which PCs it suits:** for PCs where Maya-L (`60.0 GB`) and Maya-M (`45.9 GB`) do not fit — about `38.6 GB` of weights (`48–56 GB` of VRAM + RAM in total recommended). Where Maya-L fits, it stays the default. On NVIDIA Tesla V100 (`1×`, `2× PP`, `3× TP`), Maya-S matches or edges out Maya-L in both decoding and 2K prompt reading; on AMD it answers faster with MTP on Gorgon Halo (`+43%`), Halo + RX 7900 XTX (`+4%`), and RX 7900 XTX (`+9%`).
+- **Measured performance on Maya-S (`maya-nemochonk`):**
+  - **NVIDIA (CUDA, built for Volta and newer `sm_70+`; tested on Tesla V100):** **3× V100 (`TP=3`)** `109.1 tok/s` plain / `144.4 tok/s` med (`156.9` peak) with MTP (`1,472 tok/s` 2K / `1,363 tok/s` 8K prompt); **2× V100 (`PP=2`)** `69.9 tok/s` plain / `90.8 tok/s` med (`95.5` peak) with MTP (`1,404 tok/s` 2K / `1,284 tok/s` 8K prompt); **1× V100 offload** (warm `.nc_eprof`) `45.0 tok/s` plain / `60.7 tok/s` med (`66.8` peak) with MTP (`1,053 tok/s` 2K / `913 tok/s` 8K prompt; cold `43.2 / 55.4`).
+  - **AMD (HIP):** **Gorgon Halo + RX 7900 XTX mixed** `78.2 tok/s` plain / `105.6 tok/s` with MTP (`+4%` over Maya-L; `1,858 tok/s` 2K prompt); **Gorgon Halo (UMA)** `30.2 tok/s` plain / `44.3 tok/s` with MTP (`+35%` / `+43%` over Maya-L; `807 tok/s` 2K prompt); **RX 7900 XTX alone** `57.3 tok/s` plain / `91.4 tok/s` with MTP (`+9%` over Maya-L; `1,729 tok/s` cold / `1,432 tok/s` warm 2K prompt).
+  - **Intel Arc (SYCL):** not measured on Maya-S in this release (SYCL IQ2/IQ3 kernels passed synthetic verification; Maya-L stays the default on Intel Arc where it fits).
+- **Install:** `./setup.sh --model nemochonk-maya-s` (Windows: `START-MAYA.bat --model nemochonk-maya-s`), or install from the **Models** page in the browser.
+
+### Refusal ablation (opt-in)
+- **Refusal ablation for Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`, opt-in):** Maya's own direction file (layer 25, scale `1.75`, shared across Maya-L, Maya-M, and Maya-S) is in the model's repo; setup downloads it (pinned by commit and SHA-256) and the Models page shows its switch. It is off until you switch it on (the Models page, or a request's `"ablate"`), and with it off the answers are bit-identical to plain runs across NVIDIA, AMD, and Intel Arc. On our held-out test prompts, refused requests went from `100%` to `3.9%` with thinking off (`0%` false refusals on ordinary prompts on Maya-L and Maya-S, `1.0%` on Maya-M) and from `95.8%` to `4.2–12.5%` with thinking on (`0%` false refusals on ordinary prompts across all three sizes).
+
+### Intel Arc (Linux / WSL2) speed-ups on Mistral 5 Nano (`maya-nemochonk`)
+- **Much faster Linux / WSL2 performance on Maya-L** (`Arc B580` 12 GB + 64 GB host RAM).
+- **Measured with the default launcher on Maya-L (`60.0 GB`) at 56 GiB WSL2 memory with the model on the Linux ext4 disk:** `24.9 tok/s` plain / `25.8 tok/s` with MTP and `252 tok/s` 2K prompt (up to `29.4` plain / `33.0` MTP / `394 tok/s` warm 2K with `UR_L0_USE_IMMEDIATE_COMMANDLISTS=1`). Achieving the 56 GiB figures requires raising the WSL2 memory limit in `%UserProfile%\.wslconfig` (for example `memory=56GB` on a 64 GB PC) and storing the model on the Linux ext4 disk (`~/maya-models`, which setup already defaults to on WSL2).
+
+### Fixes
+- **Fixed:** Maya-M no longer fails to start on three GPUs in tensor-parallel mode (v1.2.25). Verified on 3× Tesla V100 (`TP=3`): Maya-M `106.1 tok/s` plain / `147.2 tok/s` MTP (`1,471 tok/s` 2K), Maya-S `109.1 tok/s` plain / `144.4 tok/s` MTP (`1,472 tok/s` 2K), and Maya-L bit-exact unchanged.
+
+## v1.2.25 - 2026-12-18
+
+Added **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) · Maya-M** (`IQ3_S` routed experts + `Q8_0` dense weights + built-in MTP) to setup and the Models page (`--setup --model nemochonk-maya-m`). Maya-L and all other models are unchanged from v1.2.24.
+
+### Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) · Maya-M
+- **Smaller quant, very close to Maya-L:** `45.9 GB` (`42.8 GiB`) across 2 GGUF shards (`IQ3_S` routed experts, `Q8_0` dense weights, inline MTP) at [peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF), sharing the same `3.34 GB` BF16 vision projector (`vision/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf`) with Maya-L. Held-out KL divergence against Maya-L: **`0.0197`** (80 held-out sequences, 121K own tokens across 15 categories).
+- **Which PCs it suits:** for PCs where Maya-L does not fit — about `46 GB` of weights instead of `60 GB` (`56–64 GB` of VRAM + RAM in total recommended). Where Maya-L fits, it stays the default. Maya-M answers faster on Gorgon Halo (`+37%` plain, `+44%` with MTP) and the same on Halo + XTX.
+- **Measured performance on Maya-M (`maya-nemochonk`):**
+  - **AMD (HIP):** **Gorgon Halo + RX 7900 XTX mixed** `78.3 tok/s` plain / `100.2 tok/s` with MTP (`1,311 tok/s` 2K prompt); **Gorgon Halo (UMA)** `30.6 tok/s` plain / `44.6 tok/s` with MTP (`+37%` / `+44%` over Maya-L; `624 tok/s` 2K prompt); **RX 7900 XTX alone** `54.1 tok/s` plain / `71.0 tok/s` with MTP (`1,430 tok/s` cold / `1,211 tok/s` warm 2K prompt).
+  - **NVIDIA (CUDA, built for Volta and newer `sm_70+`):** tested on NVIDIA L4 (`sm_89`).
+  - **Intel Arc (SYCL):** tested on Windows 11 (Arc B580).
+- **Install:** `./setup.sh --model nemochonk-maya-m` (Windows: `START-MAYA.bat --model nemochonk-maya-m`), or install from the **Models** page in the browser.
+
+### Fixes
+- **Fixed:** Windows NVIDIA (CUDA) build of the Mistral engine on PCs with a non-UTF-8 system code page (#1832, thanks ajb3296).
 
 ## v1.2.24 - 2026-12-18
 
