@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 
 import maya  # noqa: E402
+from serve import model_api  # noqa: E402
 
 
 def load_script(name: str, filename: str):
@@ -59,7 +60,7 @@ class NemoChonkEntrypoint(unittest.TestCase):
         self.root = tmp / "root"
         self.state.mkdir()
         self.root.mkdir()
-        self.cfg = str(self.state / "maya-nemochonk-maya-l.json")
+        self.cfg = str(self.state / "maya-nemochonk-nano-95b.json")
         self._real_isdir = self.s.os.path.isdir
         self._real_isfile = self.s.os.path.isfile
         self._patches = [
@@ -129,9 +130,43 @@ class NemoChonkEntrypoint(unittest.TestCase):
             self.s.manage_nemochonk(self.cfg)
             self.setup_mock.assert_not_called()
             self.assertFalse(Path(self.cfg).exists())
+            with mock.patch.dict(self.s.env, {"MAYA_MODEL": "nemochonk-nano-95b"}):
+                with self.assertRaises(SystemExit):
+                    self.s.manage_nemochonk(self.cfg)
             with mock.patch.dict(self.s.env, {"MAYA_MODEL": "nemochonk-maya-l"}):
                 with self.assertRaises(SystemExit):
                     self.s.manage_nemochonk(self.cfg)
+
+    def test_kept_config_is_named_nemochonk_nano_95b(self):
+        self.s.manage_nemochonk(self.cfg)
+        c = json.loads(Path(self.cfg).read_text(encoding="utf-8"))
+        self.assertEqual(c["model_name"], "nemochonk-nano-95b")
+        self.assertEqual(model_api.public_name(Path(self.cfg)).removeprefix("maya-"), "nemochonk-nano-95b")
+        self.assertEqual(model_api.find_config(self.state, "nemochonk-nano-95b"), Path(self.cfg))
+
+    def test_legacy_maya_l_config_migrates_without_setup(self):
+        legacy = self.state / "maya-nemochonk-maya-l.json"
+        self._fake_setup([])
+        (self.root / "maya-nemochonk-maya-l.json").replace(legacy)
+        self.s.manage_nemochonk(self.cfg)
+        self.setup_mock.assert_not_called()
+        self.assertFalse(legacy.exists())
+        self.assertTrue(Path(self.cfg).is_file())
+        c = json.loads(Path(self.cfg).read_text(encoding="utf-8"))
+        self.assertEqual(c["model_name"], "nemochonk-nano-95b")
+        self.assertEqual(model_api.find_config(self.state, "nemochonk-nano-95b"), Path(self.cfg))
+
+    def test_main_selects_nemochonk_nano_95b_config(self):
+        with mock.patch.object(self.s, "seed_data"), \
+                mock.patch.object(self.s, "manage_hy4"), \
+                mock.patch.object(self.s, "manage_glm"), \
+                mock.patch.object(self.s, "manage_qwen4"), \
+                mock.patch.object(self.s, "manage_nemochonk"), \
+                mock.patch.object(self.s, "start_server", return_value=0) as start_server:
+            for name in ("nemochonk-nano-95b", "nemochonk-maya-l"):
+                with self.subTest(MAYA_MODEL=name), mock.patch.dict(self.s.env, {"MAYA_MODEL": name}):
+                    self.assertEqual(self.s.main(), 0)
+                    self.assertEqual(start_server.call_args.args, (self.cfg, []))
 
     def test_fresh_setup_writes_and_refreshes_kept_config(self):
         self.s.manage_nemochonk(self.cfg)

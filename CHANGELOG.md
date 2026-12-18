@@ -7,10 +7,12 @@ only what changed and starts; the model is not downloaded again.
 ## Unreleased
 
 Docker now builds the Mistral 5 Nano (`maya-nemochonk`) engine into the image and manages its kept configuration
-(`MAYA_MODEL=nemochonk-maya-l`, or a runtime `/models/load` switch): `docker/build.py` gains a `nemochonk` stage,
+(`MAYA_MODEL=nemochonk-nano-95b`, or a runtime `/models/load` switch): `docker/build.py` gains a `nemochonk` stage,
 `docker/build.sh` checks the binary and its libraries, and `docker/start.py` runs the repository's own setup
 against the mounted Maya-L tree on first start and refreshes the context, KV format, MTP drafting, CPU vision
-(`--vision-cpu`) and refusal ablation from `MAYA_NC_*` on every start. NemoChonk's kept-conversation slots get their
+(`--vision-cpu`) and refusal ablation from `MAYA_NC_*` on every start. The kept configuration is named
+`/state/maya-nemochonk-nano-95b.json` (an existing `maya-nemochonk-maya-l.json` is renamed on start, and
+`MAYA_MODEL=nemochonk-maya-l` remains accepted), so `/models/load` and inference both use `nemochonk-nano-95b`. NemoChonk's kept-conversation slots get their
 own file (`MAYA_NC_SLOT_*`, `/data/slots/nemochonk-maya-l.ncslots` by default) instead of sharing Qwen4's `.q4slots`.
 On NVIDIA GPUs (`--backend cuda`), NemoChonk now keeps switched-away conversations in RAM slots and in that
 `.ncslots` file (`state_io()` with the CPU engine's canonical `NCRS`/`NCRF` v2 records across single-GPU,

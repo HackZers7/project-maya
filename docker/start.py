@@ -16,7 +16,7 @@ switches the server to it (a 503 + Retry-After answers while it restarts into th
 
 MAYA_MODEL is the model the server starts with and the bare /models/load (no name) loads:
 "glm-5.3-flash" (GLM's Maya-M quant), "hy4-flash" (Tencent's Hy4-Flash, AngelSlim's Q4_K_M),
-"qwen4-35b-a3b" (Qwen4-35B-A3B, unsloth's UD-Q6_K_XL) or "nemochonk-maya-l" (Mistral 5 Nano,
+"qwen4-35b-a3b" (Qwen4-35B-A3B, unsloth's UD-Q6_K_XL) or "nemochonk-nano-95b" (Mistral 5 Nano,
 peasantsmith's lossless Maya-L quant). Only one model runs at a time; switching
 no longer needs a container recreate - /models/load with the other model's name does it.
 All models' configurations are kept in /state and refreshed from MAYA_* at every start,
@@ -147,7 +147,7 @@ DEFAULTS = {
     "MAYA_NC_SLOT_FILE": "/data/slots/nemochonk-maya-l.ncslots",  # NemoChonk's own kept-conversations file
     "MAYA_NC_SLOT_FILE_MIB": "61440",      # the file's cap, MiB (60 GB, like Qwen4's)
     "MAYA_MODEL": "glm-5.3-flash",         # the default model: "glm-5.3-flash", "hy4-flash", "qwen4-35b-a3b" or
-                                           # "nemochonk-maya-l"
+                                           # "nemochonk-nano-95b" ("nemochonk-maya-l" also accepted)
     "MAYA_MODELS_DIRS": "/models",         # the mounted models root: lets runtime LoRA paths reach adapters placed
                                            # beside the model trees (<models>/<owner>/<repo>/...), not only inside one
 }
@@ -515,7 +515,7 @@ def manage_nemochonk(cfg: str) -> None:
     BF16 vision projector are read in place from the mounted model tree, and the setup extracts
     the Tekken tokenizer and chat template into <tree>/maya-nemochonk/tokenizer. The kept config's
     file name is the name the model management API shows and accepts (maya-<name>.json -> "<name>"),
-    so a load or a switch names the model "nemochonk-maya-l".
+    so a load or a switch names the model "nemochonk-nano-95b", the same as inference's model_name.
 
     The knobs' refresh below mirrors what the setup writes: the cards, the context, the KV format
     (kept in VRAM - this engine takes and ignores --kv-streaming/--kv-resident, so neither is written
@@ -526,17 +526,24 @@ def manage_nemochonk(cfg: str) -> None:
     quant = "Maya-L"    # the quant folder of the GGUF tree that runs (the one on this machine)
     quant_dir = os.path.join(nc_root, quant)
     if not os.path.isdir(quant_dir):
-        if env["MAYA_MODEL"] == "nemochonk-maya-l":
-            sys.exit(f"[entrypoint] MAYA_MODEL=nemochonk-maya-l, but {quant_dir} does not exist - the Maya-L "
+        if env["MAYA_MODEL"] in ("nemochonk-nano-95b", "nemochonk-maya-l"):
+            sys.exit(f"[entrypoint] MAYA_MODEL={env['MAYA_MODEL']}, but {quant_dir} does not exist - the Maya-L "
                      "set must be there: the two MXFP4 GGUF shards, and vision/mmproj-...-BF16.gguf at the tree's root")
         say(f"[entrypoint] note: {quant_dir} does not exist - the NemoChonk configuration is not managed;"
-            "\n[entrypoint]       a /models/load naming nemochonk-maya-l will fail until the set is mounted")
+            "\n[entrypoint]       a /models/load naming nemochonk-nano-95b will fail until the set is mounted")
         return
 
     draft = env["MAYA_NC_DRAFT"].strip().lower()
     if draft not in ("auto", "mtp", "off"):
         sys.exit(f"[entrypoint] MAYA_NC_DRAFT={env['MAYA_NC_DRAFT']} does not apply to NemoChonk's Maya-L set "
                  "(no DFlash2 drafter in the set): use mtp, auto or off")
+
+    # the kept configuration used to be named after the Maya-L quant (maya-nemochonk-maya-l.json); rename it so
+    # /models/load takes "nemochonk-nano-95b", the same name the config carries in model_name
+    old_cfg = os.path.join(STATE, "maya-nemochonk-maya-l.json")
+    if not os.path.isfile(cfg) and os.path.isfile(old_cfg):
+        os.replace(old_cfg, cfg)
+        say(f"[entrypoint] renamed the kept NemoChonk configuration to {cfg} (the name /models/load shows)")
 
     if os.path.isfile(cfg):
         # the kept configuration embeds its quant (the --model shard path), so a pinned-quant switch
@@ -590,6 +597,7 @@ def manage_nemochonk(cfg: str) -> None:
 
     with open(cfg) as f:
         c = json.load(f)
+    c["model_name"] = "nemochonk-nano-95b"
     c["idle_unload_s"] = int(env["MAYA_IDLE_UNLOAD_S"] or 0)
     gpus = [int(g) for g in env["MAYA_NC_GPUS"].split(",") if g.strip()]
     c["gpu"] = gpus
@@ -670,9 +678,9 @@ def manage_glm(cfg: str) -> None:
                 pass
             sys.exit(f"[entrypoint] MAYA_MODEL=glm-5.3-flash, but {quant_dir} does not exist;"
                      f" the folders of the GGUF tree: {listing or 'unreadable'}")
-        if env["MAYA_MODEL"] not in ("hy4-flash", "qwen4-35b-a3b", "nemochonk-maya-l"):
+        if env["MAYA_MODEL"] not in ("hy4-flash", "qwen4-35b-a3b", "nemochonk-nano-95b", "nemochonk-maya-l"):
             sys.exit(f"[entrypoint] MAYA_MODEL={env['MAYA_MODEL']} is neither glm-5.3-flash, hy4-flash, "
-                     f"qwen4-35b-a3b nor nemochonk-maya-l, and {quant_dir} does not exist")
+                     f"qwen4-35b-a3b nor nemochonk-nano-95b, and {quant_dir} does not exist")
         say(f"[entrypoint] note: {quant_dir} does not exist - the GLM configuration is not managed;"
             "\n[entrypoint]       a /models/load naming glm-5.3-flash will fail until it is mounted")
         return
@@ -836,7 +844,7 @@ def main() -> int:
     glm_cfg = os.path.join(STATE, "maya-glm-5.3-flash.json")
     hy4_cfg = os.path.join(STATE, "maya-hy4-flash.json")
     q4_cfg = os.path.join(STATE, "maya-qwen4-35b-a3b.json")
-    nc_cfg = os.path.join(STATE, "maya-nemochonk-maya-l.json")
+    nc_cfg = os.path.join(STATE, "maya-nemochonk-nano-95b.json")
     manage_hy4(hy4_cfg)
     manage_glm(glm_cfg)
     manage_qwen4(q4_cfg)
@@ -848,7 +856,7 @@ def main() -> int:
         cfg, start_args = hy4_cfg, []          # maya-hy4 serves one request at a time
     elif env["MAYA_MODEL"] == "qwen4-35b-a3b":
         cfg, start_args = q4_cfg, []           # maya-qwen4moe takes its concurrency in the config's args
-    elif env["MAYA_MODEL"] == "nemochonk-maya-l":
+    elif env["MAYA_MODEL"] in ("nemochonk-nano-95b", "nemochonk-maya-l"):
         cfg, start_args = nc_cfg, []           # maya-nemochonk serves one answer at a time
     else:
         cfg, start_args = glm_cfg, ["--parallel", env["MAYA_PARALLEL"]]
