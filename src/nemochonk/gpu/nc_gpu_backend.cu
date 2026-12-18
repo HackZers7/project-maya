@@ -7375,18 +7375,9 @@ __device__ __forceinline__ float kv_read_elem(const uint8_t * base, int mode, in
     return d * (float) reinterpret_cast<const int8_t *>(blk + 2)[i & 31];
 }
 
-__global__ void kv_store_kernel(uint8_t * __restrict__ dst_base, const float * __restrict__ src_base, int dim,
-                                int mode, int64_t pos0_imm, const int64_t * __restrict__ d_pos0 = nullptr) {
-    const int t      = (int) blockIdx.y;
-    const int lane   = (int) (threadIdx.x & 31);
-    const int b      = (int) blockIdx.x;
-    const int idx    = b * 32 + lane;
-    const bool active = idx < dim;
-    const float * src = src_base + (size_t) t * dim;
-    const int64_t pos0 = d_pos0 ? *d_pos0 : pos0_imm;
-    const int64_t row  = pos0 + t;
-    const int     m    = kv_effective_mode(mode, dim);
-    const float   v    = active ? src[idx] : 0.0f;
+__device__ __forceinline__ void kv_store_row_f32(uint8_t * __restrict__ dst_base, int dim, int mode, int64_t row,
+                                                 int idx, bool active, float v, int lane) {
+    const int m = kv_effective_mode(mode, dim);
     if (m == 0) {
         if (active) {
             reinterpret_cast<float *>(dst_base)[(size_t) row * dim + idx] = v;
@@ -7398,7 +7389,7 @@ __global__ void kv_store_kernel(uint8_t * __restrict__ dst_base, const float * _
     } else {
         const float     mx = nc_warp_max(fabsf(v));
         const size_t    rb = (size_t) (dim >> 5) * 34u;
-        uint8_t *       blk = dst_base + (size_t) row * rb + (size_t) b * 34u;
+        uint8_t *       blk = dst_base + (size_t) row * rb + (size_t) (idx >> 5) * 34u;
         if (!(mx > 1e-30f)) {
             if (lane == 0) { blk[0] = 0; blk[1] = 0; }
             if (active) { reinterpret_cast<int8_t *>(blk + 2)[lane] = 0; }
@@ -7417,6 +7408,42 @@ __global__ void kv_store_kernel(uint8_t * __restrict__ dst_base, const float * _
             if (active) { reinterpret_cast<int8_t *>(blk + 2)[lane] = (int8_t) qi; }
         }
     }
+}
+
+__global__ void kv_store_kernel(uint8_t * __restrict__ dst_base, const float * __restrict__ src_base, int dim,
+                                int mode, int64_t pos0_imm, const int64_t * __restrict__ d_pos0 = nullptr) {
+    const int t       = (int) blockIdx.y;
+    const int lane    = (int) (threadIdx.x & 31);
+    const int idx     = (int) blockIdx.x * 32 + lane;
+    const bool active = idx < dim;
+    const int64_t pos0 = d_pos0 ? *d_pos0 : pos0_imm;
+    kv_store_row_f32(dst_base, dim, mode, pos0 + t, idx, active, active ? src_base[(size_t) t * dim + idx] : 0.0f,
+                     lane);
+}
+
+// Canonical state_io(): dequantize a batch of cache rows [row0, row0 + rows) into FP32 (one row per blockIdx.y).
+__global__ void slot_kv_to_f32_kernel(const uint8_t * __restrict__ src, float * __restrict__ dst, int dim, int mode,
+                                      int64_t row0, int rows) {
+    const int r = (int) blockIdx.y;
+    if (r >= rows) { return; }
+    const int col = (int) blockIdx.x * 256 + (int) threadIdx.x;
+    if (col < dim) {
+        dst[(size_t) r * dim + col] = kv_read_elem(src, mode, dim, row0 + r, col);
+    }
+}
+
+// Canonical state_io(): quantize FP32 rows [0, rows) back into the cache's f16 / q8 / f32 format at row0.
+__global__ void slot_f32_to_kv_kernel(uint8_t * __restrict__ dst_base, const float * __restrict__ src_base, int dim,
+                                      int mode, int64_t row0, int rows) {
+    const int t       = (int) blockIdx.y;
+    if (t >= rows) { return; }
+    const int lane    = (int) (threadIdx.x & 31);
+    const int col     = (int) blockIdx.x * 256 + (int) threadIdx.x;
+    const bool active = col < dim;
+    // In Q8_0 mode (dim % 32 == 0) each warp owns a whole 32-wide block; skip trailing out-of-range warps.
+    if (!active && kv_effective_mode(mode, dim) == 2) { return; }
+    kv_store_row_f32(dst_base, dim, mode, row0 + t, col, active,
+                     active ? src_base[(size_t) t * dim + col] : 0.0f, lane);
 }
 
 __device__ __forceinline__ uint32_t nc_float_to_ord(float f) {
@@ -18156,10 +18183,12 @@ class cuda_backend final : public backend {
         mem_.kv_per_input = (uint64_t) (sparse_count_ * (uint32_t) tp_n_ + (mtp_ ? 1u : 0u)) * kv_bytes_per_layer_tok;
         mem_.vram_used = weights_bytes_;
         mem_.ram_used = ram_bytes_;
-        rp_bytes_ = 100 + 16ull * gdp_count_ + state_per;
+        // Exact NCRF v2 record size: 104-byte header + (u64 conv_n + u64 s_n) per GDP layer + optional u64 last_h_n.
+        rp_bytes_ = 104 + 16ull * gdp_count_ + state_per + (mtp_ ? 8ull : 0ull);
     }
 
     ~cuda_backend() override {
+        free_slot_staging();
         if (mixed_helper_ && !profile_path_.empty() && counters_.expert_lookups > 0) {
             save_expert_profile();
         } else if (any_offload_ && !mixed_helper_ && !profile_path_.empty() &&
@@ -18790,7 +18819,38 @@ class cuda_backend final : public backend {
         load_fixed(st, it->second.bytes);
     }
     uint64_t rp_bytes_at(int64_t) const override { return rp_bytes_; }
-    bool state_io() const override { return false; }
+    bool state_io() const override { return true; }
+    void seq_write(int32_t seq, std::vector<uint8_t> & out) const override {
+        need(seq);
+        SeqGpu & st = *seqs_[(size_t) seq];
+        // backend::seq_write is const, but flushing deferred MTP catch-up mutates the sequence (never the model).
+        cuda_backend * self = const_cast<cuda_backend *>(this);
+        if (mtp_) {
+            if (tp_) { self->flush_mtp_tp(st); }
+            else { self->flush_mtp_pipe(st); }
+        }
+        serialize_seq(st, out);
+    }
+    void seq_read(int32_t seq, const uint8_t * data, size_t n) override {
+        need(seq);
+        load_seq(*seqs_[(size_t) seq], data, n);
+    }
+    void rp_write(int32_t rp, std::vector<uint8_t> & out) const override {
+        const auto it = rps_.find(rp);
+        if (it == rps_.end()) { throw error(strf_("no restore point %d", rp)); }
+        out.insert(out.end(), it->second.bytes.begin(), it->second.bytes.end());
+    }
+    restore_point rp_read(const uint8_t * data, size_t n) override {
+        validate_fixed(data, n, -1);
+        uint64_t pos = 0;
+        std::memcpy(&pos, data + 96, 8);  // validated above: 104-byte header
+        if (pos == 0) { throw error("restore point: a restore point needs a sequence that holds inputs"); }
+        const int32_t id = next_rp_++;
+        RpData & d = rps_[id];
+        d.pos = (int64_t) pos;
+        d.bytes.assign(data, data + n);
+        return restore_point{id, (int64_t) pos, (uint64_t) n};
+    }
 
     int32_t draft(int32_t seq, int32_t last, int32_t n_max, float p_min, std::vector<int32_t> & out) override {
         std::vector<float> p;
@@ -20175,137 +20235,350 @@ class cuda_backend final : public backend {
         s.kv.clear();
     }
 
-    // serialize GDP states (and MTP last_h) for a restore point (same NCRF v2 layout as the CPU engine)
-    std::vector<uint8_t> serialize_fixed(const SeqGpu & st) {
-        std::vector<uint8_t> out;
-        auto u32 = [&](uint32_t v) { out.insert(out.end(), (uint8_t *) &v, (uint8_t *) &v + 4); };
-        auto u64 = [&](uint64_t v) { out.insert(out.end(), (uint8_t *) &v, (uint8_t *) &v + 8); };
-        auto f32v = [&](const std::vector<float> & v) {
-            u64((uint64_t) v.size());
-            const uint8_t * p = reinterpret_cast<const uint8_t *>(v.data());
-            out.insert(out.end(), p, p + v.size() * sizeof(float));
-        };
-        u32(0x4652434Eu);  // NCRF
-        u32(2);
-        u64((uint64_t) E_); u64((uint64_t) S_); u64((uint64_t) n_layer_); u64((uint64_t) gdp_count_);
-        u64((uint64_t) sparse_count_); u64((uint64_t) G_); u64((uint64_t) K_); u64((uint64_t) Vh_);
-        u64((uint64_t) D_); u64((uint64_t) Id_);
-        u32((uint32_t) kv_mode_);
-        u32(mtp_ ? 1u : 0u);
-        u64((uint64_t) st.len);
+    // ---- canonical state_io() records (NCRS v2 / NCRF v2, byte-compatible with nc_ref) --------------------------
+    static constexpr uint32_t kSlotMagic  = 0x5352434Eu;  // "NCRS"
+    static constexpr uint32_t kFixedMagic = 0x4652434Eu;  // "NCRF"
+    static constexpr uint32_t kSlotVer    = 2;
+
+    uint32_t canonical_kv_type() const {
+        return kv_mode_ == 0 ? (uint32_t) T_F32 : kv_mode_ == 1 ? (uint32_t) T_F16 : (uint32_t) T_Q8_0;
+    }
+
+    struct slot_writer {
+        std::vector<uint8_t> & out;
+        void bytes(const void * p, size_t n) {
+            const uint8_t * b = static_cast<const uint8_t *>(p);
+            out.insert(out.end(), b, b + n);
+        }
+        void u32(uint32_t v) { bytes(&v, 4); }
+        void u64(uint64_t v) { bytes(&v, 8); }
+        void f32v(const float * p, uint64_t n) {
+            u64(n);
+            if (n) { bytes(p, (size_t) n * sizeof(float)); }
+        }
+    };
+
+    struct slot_reader {
+        const uint8_t * p = nullptr;
+        size_t          n = 0;
+        size_t          off = 0;
+        const char *    what = "sequence state";
+
+        void need(uint64_t k) const {
+            if (k > (uint64_t) (n - off)) { throw error(std::string(what) + ": truncated data"); }
+        }
+        uint32_t u32() {
+            need(4);
+            uint32_t v;
+            std::memcpy(&v, p + off, 4);
+            off += 4;
+            return v;
+        }
+        uint64_t u64() {
+            need(8);
+            uint64_t v;
+            std::memcpy(&v, p + off, 8);
+            off += 8;
+            return v;
+        }
+        const uint8_t * f32v(uint64_t expect) {
+            const uint64_t k = u64();
+            if (k != expect) { throw error(std::string(what) + ": unexpected buffer size"); }
+            if (k > (uint64_t) (n - off) / sizeof(float)) {
+                throw error(std::string(what) + ": truncated data");
+            }
+            const uint8_t * r = p + off;
+            off += (size_t) k * sizeof(float);
+            return r;
+        }
+    };
+
+    void write_slot_header(slot_writer & w, uint32_t magic, int64_t len) const {
+        w.u32(magic);
+        w.u32(kSlotVer);
+        w.u64((uint64_t) E_); w.u64((uint64_t) S_); w.u64((uint64_t) n_layer_);
+        w.u64((uint64_t) gdp_count_); w.u64((uint64_t) sparse_count_);
+        w.u64((uint64_t) G_); w.u64((uint64_t) K_); w.u64((uint64_t) Vh_);
+        w.u64((uint64_t) D_); w.u64((uint64_t) Id_);
+        w.u32(canonical_kv_type());
+        w.u32(mtp_ ? 1u : 0u);
+        w.u64((uint64_t) len);
+    }
+
+    uint64_t read_slot_header(slot_reader & r, uint32_t magic) const {
+        if (r.u32() != magic) { throw error(std::string(r.what) + ": not a state of this engine"); }
+        if (r.u32() != kSlotVer) { throw error(std::string(r.what) + ": unsupported version"); }
+        const uint64_t geo[] = {(uint64_t) E_, (uint64_t) S_, (uint64_t) n_layer_, (uint64_t) gdp_count_,
+                                (uint64_t) sparse_count_, (uint64_t) G_, (uint64_t) K_, (uint64_t) Vh_,
+                                (uint64_t) D_, (uint64_t) Id_};
+        for (uint64_t g : geo) {
+            if (r.u64() != g) { throw error(std::string(r.what) + ": saved for a model of another geometry"); }
+        }
+        if (r.u32() != canonical_kv_type()) { throw error(std::string(r.what) + ": saved with another KV type"); }
+        if (r.u32() != (mtp_ ? 1u : 0u)) { throw error(std::string(r.what) + ": MTP mode mismatch"); }
+        const uint64_t len = r.u64();
+        if (len > (uint64_t) std::numeric_limits<int32_t>::max() || len > (uint64_t) n_ctx_) {
+            throw error(std::string(r.what) + ": sequence length exceeds the context");
+        }
+        return len;
+    }
+
+    void tp_conv_gather(const float * loc, float * full, const TpShard & sh) const {
+        const size_t ch_full = (size_t) (4 * GdpD_ + 3 * GdpV_);
+        const size_t ch_loc  = (size_t) (4 * sh.gdp_d + 3 * sh.gdp_v);
+        for (size_t slot = 0; slot < 3u; ++slot) {
+            const float * src = loc + slot * ch_loc;
+            float *       dst = full + slot * ch_full;
+            std::memcpy(dst + (size_t) sh.gdp_d0, src, (size_t) sh.gdp_d * sizeof(float));
+            for (int r = 0; r < 3; ++r) {
+                std::memcpy(dst + GdpD_ + (size_t) r * GdpD_ + (size_t) sh.gdp_d0,
+                            src + sh.gdp_d + (size_t) r * sh.gdp_d, (size_t) sh.gdp_d * sizeof(float));
+            }
+            for (int r = 0; r < 3; ++r) {
+                std::memcpy(dst + 4 * GdpD_ + (size_t) r * GdpV_ + (size_t) sh.gdp_v0,
+                            src + 4 * sh.gdp_d + (size_t) r * sh.gdp_v, (size_t) sh.gdp_v * sizeof(float));
+            }
+        }
+    }
+
+    void tp_conv_scatter(const float * full, float * loc, const TpShard & sh) const {
+        const size_t ch_full = (size_t) (4 * GdpD_ + 3 * GdpV_);
+        const size_t ch_loc  = (size_t) (4 * sh.gdp_d + 3 * sh.gdp_v);
+        for (size_t slot = 0; slot < 3u; ++slot) {
+            const float * src = full + slot * ch_full;
+            float *       dst = loc + slot * ch_loc;
+            std::memcpy(dst, src + (size_t) sh.gdp_d0, (size_t) sh.gdp_d * sizeof(float));
+            for (int r = 0; r < 3; ++r) {
+                std::memcpy(dst + sh.gdp_d + (size_t) r * sh.gdp_d,
+                            src + GdpD_ + (size_t) r * GdpD_ + (size_t) sh.gdp_d0, (size_t) sh.gdp_d * sizeof(float));
+            }
+            for (int r = 0; r < 3; ++r) {
+                std::memcpy(dst + 4 * sh.gdp_d + (size_t) r * sh.gdp_v,
+                            src + 4 * GdpD_ + (size_t) r * GdpV_ + (size_t) sh.gdp_v0,
+                            (size_t) sh.gdp_v * sizeof(float));
+            }
+        }
+    }
+
+    // Bounded reusable pinned-host + per-device scratch buffers (2 x 8 MiB), allocated lazily on first slot I/O.
+    struct SlotStaging {
+        static constexpr size_t kBufBytes = 8ull << 20;
+        uint8_t * host[2] = {nullptr, nullptr};
+        std::vector<uint8_t *>   dev;
+        std::vector<cudaEvent_t> ev_d2h[2];
+        std::vector<cudaEvent_t> ev_h2d[2];
+        std::vector<cudaEvent_t> ev_compute;
+    };
+    mutable std::unique_ptr<SlotStaging> slot_stg_;
+
+    void ensure_slot_staging() const {
+        if (slot_stg_) { return; }
+        std::unique_ptr<SlotStaging> s(new SlotStaging());
+        s->dev.resize(devs_.size(), nullptr);
+        s->ev_compute.resize(devs_.size(), nullptr);
+        for (int b = 0; b < 2; ++b) {
+            s->ev_d2h[b].resize(devs_.size(), nullptr);
+            s->ev_h2d[b].resize(devs_.size(), nullptr);
+        }
+        slot_stg_ = std::move(s);
+        try {
+            for (int b = 0; b < 2; ++b) {
+                NCCK(cudaMallocHost((void **) &slot_stg_->host[b], SlotStaging::kBufBytes));
+            }
+            for (size_t di = 0; di < devs_.size(); ++di) {
+                cudaSetDevice(devs_[di].runtime);
+                NCCK(cudaMalloc((void **) &slot_stg_->dev[di], 2 * SlotStaging::kBufBytes));
+                for (int b = 0; b < 2; ++b) {
+                    NCCK(cudaEventCreateWithFlags(&slot_stg_->ev_d2h[b][di], cudaEventDisableTiming));
+                    NCCK(cudaEventCreateWithFlags(&slot_stg_->ev_h2d[b][di], cudaEventDisableTiming));
+                }
+                NCCK(cudaEventCreateWithFlags(&slot_stg_->ev_compute[di], cudaEventDisableTiming));
+            }
+        } catch (...) {
+            free_slot_staging();
+            throw;
+        }
+    }
+
+    void free_slot_staging() const {
+        if (!slot_stg_) { return; }
+        for (int b = 0; b < 2; ++b) {
+            if (slot_stg_->host[b]) { cudaFreeHost(slot_stg_->host[b]); }
+        }
+        for (size_t di = 0; di < devs_.size(); ++di) {
+            cudaSetDevice(devs_[di].runtime);
+            if (slot_stg_->dev[di]) { cudaFree(slot_stg_->dev[di]); }
+            for (int b = 0; b < 2; ++b) {
+                if (slot_stg_->ev_d2h[b][di]) { cudaEventDestroy(slot_stg_->ev_d2h[b][di]); }
+                if (slot_stg_->ev_h2d[b][di]) { cudaEventDestroy(slot_stg_->ev_h2d[b][di]); }
+            }
+            if (slot_stg_->ev_compute[di]) { cudaEventDestroy(slot_stg_->ev_compute[di]); }
+        }
+        slot_stg_.reset();
+    }
+
+    void slot_write_f32(const SeqGpu::KvSt & kv, const uint8_t * src, int64_t row0, int64_t rows, int64_t dim,
+                        slot_writer & w) const {
+        w.u64((uint64_t) (rows * dim));
+        if (rows <= 0) { return; }
+        if (dim <= 0 || (uint64_t) dim * sizeof(float) > SlotStaging::kBufBytes) {
+            throw error("sequence state: row exceeds the slot staging buffer");
+        }
+        ensure_slot_staging();
+        const int64_t chunk = std::max<int64_t>(
+            1, (int64_t) (SlotStaging::kBufBytes / ((size_t) dim * sizeof(float))));
+        const size_t di = (size_t) kv.di;
+        const DevCtx & d = devs_[di];
+        cudaSetDevice(d.runtime);
+        const bool async_copy = d.copy_d2h_stream != d.stream;
+        if (async_copy) { NCCK(cudaEventRecord(slot_stg_->ev_compute[di], d.stream)); }
+        int buf = 0;
+        bool pending[2] = {false, false};
+        size_t pending_bytes[2] = {0, 0};
+        for (int64_t r = 0; r < rows; r += chunk) {
+            const int64_t nr = std::min(chunk, rows - r);
+            const size_t bytes = (size_t) nr * (size_t) dim * sizeof(float);
+            if (pending[buf]) {
+                NCCK(cudaEventSynchronize(slot_stg_->ev_d2h[buf][di]));
+                w.bytes(slot_stg_->host[buf], pending_bytes[buf]);
+                pending[buf] = false;
+            }
+            uint8_t * scratch = slot_stg_->dev[di] + (size_t) buf * SlotStaging::kBufBytes;
+            if (async_copy) { NCCK(cudaStreamWaitEvent(d.copy_d2h_stream, slot_stg_->ev_compute[di], 0)); }
+            slot_kv_to_f32_kernel<<<dim3((unsigned) grid_for((int) dim, 256), (unsigned) nr, 1), 256, 0,
+                                    d.copy_d2h_stream>>>(src, reinterpret_cast<float *>(scratch), (int) dim,
+                                                         kv_mode_, row0 + r, (int) nr);
+            NCCK(cudaGetLastError());
+            NCCK(cudaMemcpyAsync(slot_stg_->host[buf], scratch, bytes, cudaMemcpyDeviceToHost, d.copy_d2h_stream));
+            NCCK(cudaEventRecord(slot_stg_->ev_d2h[buf][di], d.copy_d2h_stream));
+            pending[buf] = true;
+            pending_bytes[buf] = bytes;
+            buf ^= 1;
+        }
+        // Flush remaining chunks in submission order (buf is the oldest slot still in flight).
+        for (int k = 0; k < 2; ++k) {
+            const int b = (buf + k) & 1;
+            if (pending[b]) {
+                NCCK(cudaEventSynchronize(slot_stg_->ev_d2h[b][di]));
+                w.bytes(slot_stg_->host[b], pending_bytes[b]);
+            }
+        }
+    }
+
+    struct SlotTarget {
+        size_t  di;
+        uint8_t * dst;
+    };
+
+    void slot_read_f32(const SlotTarget * targets, int n_targets, int64_t row0, int64_t rows, int64_t dim,
+                       slot_reader & r) {
+        const uint8_t * src = r.f32v((uint64_t) (rows * dim));
+        if (rows <= 0) { return; }
+        if (dim <= 0 || (uint64_t) dim * sizeof(float) > SlotStaging::kBufBytes) {
+            throw error("sequence state: row exceeds the slot staging buffer");
+        }
+        ensure_slot_staging();
+        const int64_t chunk = std::max<int64_t>(
+            1, (int64_t) (SlotStaging::kBufBytes / ((size_t) dim * sizeof(float))));
+        for (int ti = 0; ti < n_targets; ++ti) {
+            cudaSetDevice(devs_[targets[ti].di].runtime);
+        }
+        int buf = 0;
+        bool pending[2] = {false, false};
+        for (int64_t i = 0; i < rows; i += chunk) {
+            const int64_t nr = std::min(chunk, rows - i);
+            const size_t bytes = (size_t) nr * (size_t) dim * sizeof(float);
+            if (pending[buf]) {
+                for (int ti = 0; ti < n_targets; ++ti) {
+                    const size_t di = targets[ti].di;
+                    cudaSetDevice(devs_[di].runtime);
+                    NCCK(cudaEventSynchronize(slot_stg_->ev_h2d[buf][di]));
+                }
+                pending[buf] = false;
+            }
+            std::memcpy(slot_stg_->host[buf], src + (size_t) i * (size_t) dim * sizeof(float), bytes);
+            for (int ti = 0; ti < n_targets; ++ti) {
+                const size_t di = targets[ti].di;
+                DevCtx & d = devs_[di];
+                cudaSetDevice(d.runtime);
+                uint8_t * scratch = slot_stg_->dev[di] + (size_t) buf * SlotStaging::kBufBytes;
+                NCCK(cudaMemcpyAsync(scratch, slot_stg_->host[buf], bytes, cudaMemcpyHostToDevice,
+                                     d.copy_h2d_stream));
+                slot_f32_to_kv_kernel<<<dim3((unsigned) grid_for((int) dim, 256), (unsigned) nr, 1), 256, 0,
+                                        d.copy_h2d_stream>>>(targets[ti].dst,
+                                                             reinterpret_cast<const float *>(scratch), (int) dim,
+                                                             kv_mode_, row0 + i, (int) nr);
+                NCCK(cudaGetLastError());
+                NCCK(cudaEventRecord(slot_stg_->ev_h2d[buf][di], d.copy_h2d_stream));
+            }
+            pending[buf] = true;
+            buf ^= 1;
+        }
+        for (int b = 0; b < 2; ++b) {
+            if (pending[b]) {
+                for (int ti = 0; ti < n_targets; ++ti) {
+                    const size_t di = targets[ti].di;
+                    cudaSetDevice(devs_[di].runtime);
+                    NCCK(cudaEventSynchronize(slot_stg_->ev_h2d[b][di]));
+                    NCCK(cudaStreamWaitEvent(devs_[di].stream, slot_stg_->ev_h2d[b][di], 0));
+                }
+            }
+        }
+    }
+
+    void write_gdp_layers(const SeqGpu & st, slot_writer & w) const {
         const size_t conv_n = (size_t) 3 * (size_t) m_.hp.gdp_channels();
-        const size_t s_n = (size_t) G_ * (size_t) Vh_ * (size_t) K_;
+        const size_t s_n    = (size_t) G_ * (size_t) Vh_ * (size_t) K_;
         std::vector<float> conv(conv_n), ss(s_n);
         if (tp_) {
-            const size_t ch_full = (size_t) (4 * GdpD_ + 3 * GdpV_);
+            std::vector<float> conv_loc;
             for (uint32_t gi = 0; gi < gdp_count_; ++gi) {
                 for (int di = 0; di < tp_n_; ++di) {
                     const TpShard & sh = devs_[(size_t) di].sh;
                     const size_t ch_loc = (size_t) (4 * sh.gdp_d + 3 * sh.gdp_v);
                     const size_t s_loc  = (size_t) (sh.g_n * Vh_ * K_);
-                    std::vector<float> conv_loc(3u * ch_loc);
+                    conv_loc.resize(3u * ch_loc);
                     const auto & g = st.gdp[(size_t) gi * (size_t) tp_n_ + (size_t) di];
                     cudaSetDevice(devs_[(size_t) di].runtime);
+                    NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));  // default-stream D2H ignores non-blocking streams
                     NCCK(cudaMemcpy(conv_loc.data(), g.conv_hist, 3u * ch_loc * sizeof(float), cudaMemcpyDeviceToHost));
                     NCCK(cudaMemcpy(ss.data() + (size_t) sh.g0 * (size_t) Vh_ * (size_t) K_, g.s,
                                     s_loc * sizeof(float), cudaMemcpyDeviceToHost));
-                    for (size_t slot = 0; slot < 3u; ++slot) {
-                        const float * src = conv_loc.data() + slot * ch_loc;
-                        float *       dst = conv.data() + slot * ch_full;
-                        std::memcpy(dst + (size_t) sh.gdp_d0, src, (size_t) sh.gdp_d * sizeof(float));
-                        for (int r = 0; r < 3; ++r) {
-                            std::memcpy(dst + GdpD_ + (size_t) r * GdpD_ + (size_t) sh.gdp_d0,
-                                        src + sh.gdp_d + (size_t) r * sh.gdp_d, (size_t) sh.gdp_d * sizeof(float));
-                        }
-                        for (int r = 0; r < 3; ++r) {
-                            std::memcpy(dst + 4 * GdpD_ + (size_t) r * GdpV_ + (size_t) sh.gdp_v0,
-                                        src + 4 * sh.gdp_d + (size_t) r * sh.gdp_v, (size_t) sh.gdp_v * sizeof(float));
-                        }
-                    }
+                    tp_conv_gather(conv_loc.data(), conv.data(), sh);
                 }
-                f32v(conv);
-                f32v(ss);
+                w.f32v(conv.data(), conv_n);
+                w.f32v(ss.data(), s_n);
             }
         } else {
             for (const auto & g : st.gdp) {
                 cudaSetDevice(devs_[(size_t) g.di].runtime);
+                NCCK(cudaStreamSynchronize(devs_[(size_t) g.di].stream));
                 NCCK(cudaMemcpy(conv.data(), g.conv_hist, conv_n * sizeof(float), cudaMemcpyDeviceToHost));
                 NCCK(cudaMemcpy(ss.data(), g.s, s_n * sizeof(float), cudaMemcpyDeviceToHost));
-                f32v(conv);
-                f32v(ss);
+                w.f32v(conv.data(), conv_n);
+                w.f32v(ss.data(), s_n);
             }
         }
-        if (mtp_) {
-            std::vector<float> lh((size_t) E_);
-            cudaSetDevice(devs_[0].runtime);
-            NCCK(cudaMemcpy(lh.data(), st.last_h, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToHost));
-            f32v(lh);
-        }
-        return out;
     }
-    void load_fixed(SeqGpu & st, const std::vector<uint8_t> & b) {
-        size_t off = 0;
-        auto rd32 = [&]() -> uint32_t {
-            if (off + 4 > b.size()) { throw error("restore point: truncated"); }
-            uint32_t v; std::memcpy(&v, b.data() + off, 4); off += 4; return v;
-        };
-        auto rd64 = [&]() -> uint64_t {
-            if (off + 8 > b.size()) { throw error("restore point: truncated"); }
-            uint64_t v; std::memcpy(&v, b.data() + off, 8); off += 8; return v;
-        };
-        auto rdvec = [&](std::vector<float> & v, uint64_t expect) {
-            if (rd64() != expect) { throw error("restore point: unexpected buffer size"); }
-            if (expect * 4 > b.size() - off) { throw error("restore point: truncated"); }
-            v.resize((size_t) expect);
-            if (expect) { std::memcpy(v.data(), b.data() + off, (size_t) expect * 4); }
-            off += (size_t) expect * 4;
-        };
-        if (rd32() != 0x4652434Eu || rd32() != 2) { throw error("restore point: bad magic or version"); }
-        for (int i = 0; i < 10; ++i) {
-            const uint64_t g = rd64();
-            const uint64_t want = i == 0 ? (uint64_t) E_ : i == 1 ? (uint64_t) S_ : i == 2 ? (uint64_t) n_layer_
-                                  : i == 3 ? (uint64_t) gdp_count_ : i == 4 ? (uint64_t) sparse_count_
-                                  : i == 5 ? (uint64_t) G_ : i == 6 ? (uint64_t) K_ : i == 7 ? (uint64_t) Vh_
-                                  : i == 8 ? (uint64_t) D_ : (uint64_t) Id_;
-            if (g != want) { throw error("restore point: another model geometry"); }
-        }
-        if ((int) rd32() != kv_mode_) { throw error("restore point: another KV type"); }
-        if (rd32() != (mtp_ ? 1u : 0u)) { throw error("restore point: MTP mode mismatch"); }
-        const uint64_t len = rd64();
-        if ((int64_t) len > st.len) { throw error("restore point: longer than the sequence"); }
+
+    void read_gdp_layers(SeqGpu & st, slot_reader & r) {
         const uint64_t conv_n = (uint64_t) 3 * (uint64_t) m_.hp.gdp_channels();
-        const uint64_t s_n = (uint64_t) G_ * (uint64_t) Vh_ * (uint64_t) K_;
+        const uint64_t s_n    = (uint64_t) G_ * (uint64_t) Vh_ * (uint64_t) K_;
         std::vector<float> conv((size_t) conv_n), ss((size_t) s_n);
         if (tp_) {
-            const size_t ch_full = (size_t) (4 * GdpD_ + 3 * GdpV_);
+            std::vector<float> conv_loc;
             for (uint32_t gi = 0; gi < gdp_count_; ++gi) {
-                uint64_t c = rd64();
-                if (c != conv_n) { throw error("restore point: unexpected conv size"); }
-                if (conv_n * 4 > b.size() - off) { throw error("restore point: truncated"); }
-                std::memcpy(conv.data(), b.data() + off, (size_t) conv_n * 4); off += (size_t) conv_n * 4;
-                rdvec(ss, s_n);
+                std::memcpy(conv.data(), r.f32v(conv_n), (size_t) conv_n * sizeof(float));
+                std::memcpy(ss.data(), r.f32v(s_n), (size_t) s_n * sizeof(float));
                 for (int di = 0; di < tp_n_; ++di) {
                     const TpShard & sh = devs_[(size_t) di].sh;
                     const size_t ch_loc = (size_t) (4 * sh.gdp_d + 3 * sh.gdp_v);
                     const size_t s_loc  = (size_t) (sh.g_n * Vh_ * K_);
-                    std::vector<float> conv_loc(3u * ch_loc);
+                    conv_loc.resize(3u * ch_loc);
                     auto & g = st.gdp[(size_t) gi * (size_t) tp_n_ + (size_t) di];
-                    for (size_t slot = 0; slot < 3u; ++slot) {
-                        const float * src = conv.data() + slot * ch_full;
-                        float *       dst = conv_loc.data() + slot * ch_loc;
-                        std::memcpy(dst, src + (size_t) sh.gdp_d0, (size_t) sh.gdp_d * sizeof(float));
-                        for (int r = 0; r < 3; ++r) {
-                            std::memcpy(dst + sh.gdp_d + (size_t) r * sh.gdp_d,
-                                        src + GdpD_ + (size_t) r * GdpD_ + (size_t) sh.gdp_d0,
-                                        (size_t) sh.gdp_d * sizeof(float));
-                        }
-                        for (int r = 0; r < 3; ++r) {
-                            std::memcpy(dst + 4 * sh.gdp_d + (size_t) r * sh.gdp_v,
-                                        src + 4 * GdpD_ + (size_t) r * GdpV_ + (size_t) sh.gdp_v0,
-                                        (size_t) sh.gdp_v * sizeof(float));
-                        }
-                    }
+                    tp_conv_scatter(conv.data(), conv_loc.data(), sh);
                     cudaSetDevice(devs_[(size_t) di].runtime);
+                    NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
                     NCCK(cudaMemcpy(g.conv_hist, conv_loc.data(), 3u * ch_loc * sizeof(float), cudaMemcpyHostToDevice));
                     NCCK(cudaMemcpy(g.s, ss.data() + (size_t) sh.g0 * (size_t) Vh_ * (size_t) K_,
                                     s_loc * sizeof(float), cudaMemcpyHostToDevice));
@@ -20313,30 +20586,74 @@ class cuda_backend final : public backend {
             }
         } else {
             for (auto & g : st.gdp) {
-                uint64_t c = rd64();
-                if (c != conv_n) { throw error("restore point: unexpected conv size"); }
-                if (conv_n * 4 > b.size() - off) { throw error("restore point: truncated"); }
-                std::memcpy(conv.data(), b.data() + off, (size_t) conv_n * 4); off += (size_t) conv_n * 4;
-                rdvec(ss, s_n);
+                std::memcpy(conv.data(), r.f32v(conv_n), (size_t) conv_n * sizeof(float));
+                std::memcpy(ss.data(), r.f32v(s_n), (size_t) s_n * sizeof(float));
                 cudaSetDevice(devs_[(size_t) g.di].runtime);
-                NCCK(cudaMemcpy(g.conv_hist, conv.data(), (size_t) conv_n * 4, cudaMemcpyHostToDevice));
-                NCCK(cudaMemcpy(g.s, ss.data(), (size_t) s_n * 4, cudaMemcpyHostToDevice));
+                NCCK(cudaStreamSynchronize(devs_[(size_t) g.di].stream));
+                NCCK(cudaMemcpy(g.conv_hist, conv.data(), (size_t) conv_n * sizeof(float), cudaMemcpyHostToDevice));
+                NCCK(cudaMemcpy(g.s, ss.data(), (size_t) s_n * sizeof(float), cudaMemcpyHostToDevice));
             }
         }
+    }
+
+    void read_last_h(SeqGpu & st, slot_reader & r) {
+        const uint8_t * lh = r.f32v((uint64_t) E_);
+        if (tp_) {
+            for (int di = 0; di < tp_n_; ++di) {
+                cudaSetDevice(devs_[(size_t) di].runtime);
+                NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
+                NCCK(cudaMemcpy(st.last_h_tp[(size_t) di], lh, (size_t) E_ * sizeof(float), cudaMemcpyHostToDevice));
+            }
+        } else {
+            cudaSetDevice(devs_[0].runtime);
+            NCCK(cudaStreamSynchronize(devs_[0].stream));
+            NCCK(cudaMemcpy(st.last_h, lh, (size_t) E_ * sizeof(float), cudaMemcpyHostToDevice));
+        }
+    }
+
+    uint64_t validate_fixed(const uint8_t * data, size_t n, int64_t max_len) const {
+        if (!data && n) { throw error("restore point: no data"); }
+        slot_reader r{data, n, 0, "restore point"};
+        const uint64_t len = read_slot_header(r, kFixedMagic);
+        if (max_len >= 0 && len > (uint64_t) max_len) {
+            throw error("restore point: longer than the sequence");
+        }
+        const uint64_t conv_n = (uint64_t) 3 * (uint64_t) m_.hp.gdp_channels();
+        const uint64_t s_n    = (uint64_t) G_ * (uint64_t) Vh_ * (uint64_t) K_;
+        for (uint32_t gi = 0; gi < gdp_count_; ++gi) {
+            r.f32v(conv_n);
+            r.f32v(s_n);
+        }
+        if (mtp_) { r.f32v((uint64_t) E_); }
+        if (r.off != r.n) { throw error("restore point: trailing bytes"); }
+        return len;
+    }
+
+    std::vector<uint8_t> serialize_fixed(const SeqGpu & st) {
+        std::vector<uint8_t> out;
+        out.reserve(rp_bytes_);
+        slot_writer w{out};
+        write_slot_header(w, kFixedMagic, st.len);
+        write_gdp_layers(st, w);
         if (mtp_) {
-            std::vector<float> lh;
-            rdvec(lh, (uint64_t) E_);
-            if (tp_) {
-                for (int di = 0; di < tp_n_; ++di) {
-                    cudaSetDevice(devs_[(size_t) di].runtime);
-                    NCCK(cudaMemcpy(st.last_h_tp[(size_t) di], lh.data(), (size_t) E_ * 4, cudaMemcpyHostToDevice));
-                }
-            } else {
-                cudaSetDevice(devs_[0].runtime);
-                NCCK(cudaMemcpy(st.last_h, lh.data(), (size_t) E_ * 4, cudaMemcpyHostToDevice));
-            }
+            std::vector<float> lh((size_t) E_);
+            cudaSetDevice(devs_[0].runtime);
+            NCCK(cudaStreamSynchronize(devs_[0].stream));
+            NCCK(cudaMemcpy(lh.data(), st.last_h, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToHost));
+            w.f32v(lh.data(), (uint64_t) E_);
         }
-        if (off != b.size()) { throw error("restore point: trailing bytes"); }
+        return out;
+    }
+
+    void load_fixed(SeqGpu & st, const std::vector<uint8_t> & b) {
+        const uint64_t len = validate_fixed(b.data(), b.size(), st.len);
+        slot_reader r{b.data(), b.size(), 0, "restore point"};
+        (void) read_slot_header(r, kFixedMagic);
+        read_gdp_layers(st, r);
+        if (mtp_) { read_last_h(st, r); }
+        st.vw_active = false;
+        st.mtp_pend_toks.clear();
+        st.mtp_pend_from_pos0 = false;
         st.len = (int64_t) len;
         for (auto & kv : st.kv) { kv.n = st.len; }
         if (mtp_) {
@@ -20344,6 +20661,118 @@ class cuda_backend final : public backend {
             st.mtp_kv.n = mn;
             for (auto & kv : st.mtp_kv_tp) { kv.n = mn; }
         }
+    }
+
+    void serialize_seq(const SeqGpu & st, std::vector<uint8_t> & out) const {
+        const uint64_t conv_n = (uint64_t) 3 * (uint64_t) m_.hp.gdp_channels();
+        const uint64_t s_n    = (uint64_t) G_ * (uint64_t) Vh_ * (uint64_t) K_;
+        const uint64_t mn     = (uint64_t) std::max<int64_t>(0, st.len - 1);
+        uint64_t total = 104 + (uint64_t) gdp_count_ * (16 + 4 * (conv_n + s_n)) +
+                         (uint64_t) sparse_count_ * (8 + 24 + 4 * (uint64_t) st.len * (uint64_t) (D_ + Vd_ + Id_));
+        if (mtp_) {
+            total += 8 + 4 * (uint64_t) E_ + 8 + 24 + 4 * mn * (uint64_t) (D_ + Vd_ + Id_);
+        }
+        out.reserve(out.size() + (size_t) total);
+        slot_writer w{out};
+        write_slot_header(w, kSlotMagic, st.len);
+        write_gdp_layers(st, w);
+        for (uint32_t si = 0; si < sparse_count_; ++si) {
+            const SeqGpu::KvSt & kv = st.kv[(size_t) si * (size_t) tp_n_];  // TP: rank 0's canonical replica
+            w.u64((uint64_t) st.len);
+            slot_write_f32(kv, kv.k, 0, st.len, D_, w);
+            slot_write_f32(kv, kv.v, 0, st.len, Vd_, w);
+            slot_write_f32(kv, kv.idx_k, 0, st.len, Id_, w);
+        }
+        if (mtp_) {
+            std::vector<float> lh((size_t) E_);
+            cudaSetDevice(devs_[0].runtime);
+            NCCK(cudaStreamSynchronize(devs_[0].stream));
+            NCCK(cudaMemcpy(lh.data(), st.last_h, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToHost));
+            w.f32v(lh.data(), (uint64_t) E_);
+            w.u64(mn);
+            const SeqGpu::KvSt & mkv = tp_ ? st.mtp_kv_tp[0] : st.mtp_kv;
+            slot_write_f32(mkv, mkv.k, 0, (int64_t) mn, D_, w);
+            slot_write_f32(mkv, mkv.v, 0, (int64_t) mn, Vd_, w);
+            slot_write_f32(mkv, mkv.idx_k, 0, (int64_t) mn, Id_, w);
+        }
+    }
+
+    void load_seq(SeqGpu & st, const uint8_t * data, size_t n) {
+        // Pass 1: validate the entire record (magic, version, geometry, KV type, MTP, all lengths and exact end)
+        // before touching any GPU buffer or live verify/pending-MTP state.
+        uint64_t len = 0;
+        {
+            if (!data && n) { throw error("sequence state: no data"); }
+            slot_reader r{data, n, 0, "sequence state"};
+            len = read_slot_header(r, kSlotMagic);
+            const uint64_t conv_n = (uint64_t) 3 * (uint64_t) m_.hp.gdp_channels();
+            const uint64_t s_n    = (uint64_t) G_ * (uint64_t) Vh_ * (uint64_t) K_;
+            for (uint32_t gi = 0; gi < gdp_count_; ++gi) {
+                r.f32v(conv_n);
+                r.f32v(s_n);
+            }
+            for (uint32_t si = 0; si < sparse_count_; ++si) {
+                if (r.u64() != len) { throw error("sequence state: K/V length differs from the cell count"); }
+                r.f32v(len * (uint64_t) D_);
+                r.f32v(len * (uint64_t) Vd_);
+                r.f32v(len * (uint64_t) Id_);
+            }
+            if (mtp_) {
+                r.f32v((uint64_t) E_);
+                const uint64_t mn = r.u64();
+                if (mn != (len > 0 ? len - 1 : 0)) { throw error("sequence state: MTP K/V length mismatch"); }
+                r.f32v(mn * (uint64_t) D_);
+                r.f32v(mn * (uint64_t) Vd_);
+                r.f32v(mn * (uint64_t) Id_);
+            }
+            if (r.off != r.n) { throw error("sequence state: trailing bytes"); }
+        }
+        // Pass 2: upload into the owning device of each layer (broadcasting replicated caches to every TP rank).
+        slot_reader r{data, n, 0, "sequence state"};
+        (void) read_slot_header(r, kSlotMagic);
+        read_gdp_layers(st, r);
+        const int nt = tp_ ? tp_n_ : 1;
+        std::vector<SlotTarget> targets((size_t) nt);
+        for (uint32_t si = 0; si < sparse_count_; ++si) {
+            for (int ti = 0; ti < nt; ++ti) {
+                auto & kv = st.kv[(size_t) si * (size_t) tp_n_ + (size_t) ti];
+                kv.n = (int64_t) len;
+                targets[(size_t) ti] = SlotTarget{(size_t) kv.di, kv.k};
+            }
+            r.u64();  // kv.n == len (validated)
+            slot_read_f32(targets.data(), nt, 0, (int64_t) len, D_, r);
+            for (int ti = 0; ti < nt; ++ti) {
+                targets[(size_t) ti].dst = st.kv[(size_t) si * (size_t) tp_n_ + (size_t) ti].v;
+            }
+            slot_read_f32(targets.data(), nt, 0, (int64_t) len, Vd_, r);
+            for (int ti = 0; ti < nt; ++ti) {
+                targets[(size_t) ti].dst = st.kv[(size_t) si * (size_t) tp_n_ + (size_t) ti].idx_k;
+            }
+            slot_read_f32(targets.data(), nt, 0, (int64_t) len, Id_, r);
+        }
+        if (mtp_) {
+            read_last_h(st, r);
+            const int64_t mn = std::max<int64_t>(0, (int64_t) len - 1);
+            r.u64();  // mn (validated)
+            for (int ti = 0; ti < nt; ++ti) {
+                targets[(size_t) ti] = SlotTarget{(size_t) ti, tp_ ? st.mtp_kv_tp[(size_t) ti].k : st.mtp_kv.k};
+            }
+            slot_read_f32(targets.data(), nt, 0, mn, D_, r);
+            for (int ti = 0; ti < nt; ++ti) {
+                targets[(size_t) ti].dst = tp_ ? st.mtp_kv_tp[(size_t) ti].v : st.mtp_kv.v;
+            }
+            slot_read_f32(targets.data(), nt, 0, mn, Vd_, r);
+            for (int ti = 0; ti < nt; ++ti) {
+                targets[(size_t) ti].dst = tp_ ? st.mtp_kv_tp[(size_t) ti].idx_k : st.mtp_kv.idx_k;
+            }
+            slot_read_f32(targets.data(), nt, 0, mn, Id_, r);
+            st.mtp_kv.n = mn;
+            for (auto & kv : st.mtp_kv_tp) { kv.n = mn; }
+        }
+        st.vw_active = false;
+        st.mtp_pend_toks.clear();
+        st.mtp_pend_from_pos0 = false;
+        st.len = (int64_t) len;
     }
 
     // ---- kernels (current device must be the workspace's device)
