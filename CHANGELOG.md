@@ -17,6 +17,8 @@ On NVIDIA GPUs (`--backend cuda`), NemoChonk now keeps switched-away conversatio
 layer-split, and tensor-parallel runs), so returning to a long chat or restarting the container resumes from the
 saved state instead of re-reading the whole prompt.
 
+- **NemoChonk: reuse the conversation prefix when appending pictures** (#1840): adding a new picture to a conversation now reuses the already-read text prefix and earlier pictures (as long as their pixels and positions match and the new picture starts after the live sequence) instead of forcing a cold prefill of the whole prompt.
+
 Docker's Qwen4-35B-A3B now pins unsloth's UD-Q5_K_XL quant (was UD-Q4_K_XL): the kept configuration is rewritten
 for the new quant automatically when it still names the old one, and a config naming the pinned quant is left
 alone. Nothing else changes - the same knobs, the same engine.
