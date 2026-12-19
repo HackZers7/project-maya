@@ -46,9 +46,11 @@ them as you chat. It measures your GPUs, CPU, RAM and SSD and tunes itself to th
 - **Everything in the box:** a chat and a live monitor in the browser, pictures on the models that read them, thinking
   levels, a Models page that downloads, loads and deletes models, a Turbo button, a one-command setup.
 
-The Qwen4 engine (`src/qwen4moe/`) ships under its own licence, the Project Maya Attribution License 1.0:
-*Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya* — [LICENSES.md](LICENSES.md)
-lists the paths.
+The Qwen4 and Mistral 5 Nano engines use the **Project Maya Attribution License 1.0** ([LICENSES.md](LICENSES.md)).
+
+*Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya*
+
+*Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya*
 
 ## Quick start
 
@@ -467,7 +469,7 @@ starts it again right away.
 - **Mac with Apple Silicon (experimental, GLM-5.3-Flash only):** `./maya.sh --backend metal` (on a Mac, `./maya.sh`
   picks Metal by itself) - see [docs/METAL.md](docs/METAL.md). Built and unit-tested on GitHub's Macs, not yet tested
   by us with the real model (we have no Mac): if you run it, please tell us how it went in an issue.
-- **Intel Arc (preview):** Inkling 2 Mini, Qwen4-35B-A3B and Mistral 5 Nano, and as experimental GLM-5.3-Flash · Maya-XS, Hy4-Flash · Maya-XS and DeepSeek V4.1 1214 · Maya-XS / Maya-S (`--model deepseek-1214-maya-xs` or `--model deepseek-1214-maya-s`), on a discrete Arc card (A-series or B-series, 8 GB of VRAM or more) on Windows or on
+- **Intel Arc (preview):** Inkling 2 Mini, Qwen4-35B-A3B and Mistral 5 Nano, and as experimental GLM-5.3-Flash · Maya-XS, Hy4-Flash · Maya-XS and DeepSeek V4.1 1214 · Maya-XS / Maya-S (`--model deepseek-1214-maya-xs` or `--model deepseek-1214-maya-s`), on a discrete Arc card (A-series or B-series, 8 GB of VRAM or more; Qwen4-35B-A3B and Mistral 5 Nano also split across several Arc cards) on Windows or on
   Linux through WSL2; `START-MAYA.bat` / `./setup.sh` picks it by itself on a PC without an NVIDIA or supported AMD card
   (`--backend intel`). It needs Intel's oneAPI DPC++/C++ compiler; oneMKL from the same installer gives full prompt-reading speed (optional) - see the
   v1.1.90, v1.1.93, v1.1.94 and v1.2.1 entries in [CHANGELOG.md](CHANGELOG.md). Integrated Intel graphics are not supported. Tested by us on one Arc B580.
@@ -582,8 +584,4 @@ Speed reports, bug reports and pull requests are welcome: [CONTRIBUTING.md](CONT
 - Maya is open source under the [MIT License](LICENSE); the notices in [LICENSE](LICENSE) and `third_party/` stay
   with every copy.
 
-**The one exception** is the Qwen4 engine — `src/qwen4moe/`, its tests, tools and documents, `tools/qwen4moe_*.py`,
-`tools/test_qwen4moe_*.py` and `cmake/qwen4moe.cmake` — which is under the **Project Maya Attribution License 1.0**
-(SPDX identifier `LicenseRef-Maya-Attribution-1.0`): *Qwen4 engine by Peasant Smith / Project Maya -
-https://github.com/mw00/project-maya*. It is not MIT, and a program built on it must display that notice.
-[LICENSES.md](LICENSES.md) lists every path and its licence.
+**Qwen4 · Mistral 5 Nano** — [Project Maya Attribution License 1.0](LICENSES.md) (`LicenseRef-Maya-Attribution-1.0`). Programs using these engines must display the applicable attribution notice. See [LICENSES.md](LICENSES.md).
