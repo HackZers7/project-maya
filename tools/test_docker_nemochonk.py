@@ -75,6 +75,8 @@ class NemoChonkEntrypoint(unittest.TestCase):
                 "MAYA_NC_GPUS": "0,1",
                 "MAYA_NC_CONTEXT": "524288",
                 "MAYA_NC_KV": "f16",
+                "MAYA_NC_KV_STREAMING": "auto",
+                "MAYA_NC_KV_RESIDENT": "",
                 "MAYA_NC_DRAFT": "mtp",
                 "MAYA_NC_ABLATE": "on",
                 "MAYA_NC_RAM_GB": "",
@@ -191,7 +193,7 @@ class NemoChonkEntrypoint(unittest.TestCase):
         self.assertEqual(self._flag(args, "--ablate-default"), "off")
         self.assertEqual(c["ablate"], {"file": NC_DIRECTION, "model": "NemoChonk-Nano-95B-A7B-Preview", "default": True})
         self.assertNotIn("--ram-gb", args)
-        self.assertNotIn("--kv-streaming", args)
+        self.assertEqual(self._flag(args, "--kv-streaming"), "auto")
         self.assertNotIn("--kv-resident", args)
         self.assertEqual(c["env"], {
             "MAYA_Q4_SLOT_KEEP": "1",
@@ -216,6 +218,33 @@ class NemoChonkEntrypoint(unittest.TestCase):
         self.assertNotIn("--ablate", args)
         self.assertNotIn("--vision-cpu", args)
         self.assertNotIn("ablate", c)
+
+    def test_kv_streaming_and_resident_refresh(self):
+        self.s.manage_nemochonk(self.cfg)
+        self.setup_mock.reset_mock()
+        with mock.patch.dict(self.s.env, {
+            "MAYA_NC_KV": "f16", "MAYA_NC_KV_STREAMING": "on", "MAYA_NC_KV_RESIDENT": "262144",
+        }):
+            self.s.manage_nemochonk(self.cfg)
+        self.setup_mock.assert_not_called()
+        args = json.loads(Path(self.cfg).read_text(encoding="utf-8"))["args"]
+        self.assertEqual(self._flag(args, "--kv"), "f16")
+        self.assertEqual(self._flag(args, "--kv-streaming"), "on")
+        self.assertEqual(self._flag(args, "--kv-resident"), "262144")
+
+        with mock.patch.dict(self.s.env, {"MAYA_NC_KV_STREAMING": "off", "MAYA_NC_KV_RESIDENT": ""}):
+            self.s.manage_nemochonk(self.cfg)
+        args = json.loads(Path(self.cfg).read_text(encoding="utf-8"))["args"]
+        self.assertEqual(self._flag(args, "--kv-streaming"), "off")
+        self.assertNotIn("--kv-resident", args)
+
+    def test_invalid_kv_streaming_rejected(self):
+        with mock.patch.dict(self.s.env, {"MAYA_NC_KV_STREAMING": "sometimes"}):
+            with self.assertRaises(SystemExit):
+                self.s.manage_nemochonk(self.cfg)
+        with mock.patch.dict(self.s.env, {"MAYA_NC_KV_RESIDENT": "-1"}):
+            with self.assertRaises(SystemExit):
+                self.s.manage_nemochonk(self.cfg)
 
     def test_invalid_draft_rejected(self):
         with mock.patch.dict(self.s.env, {"MAYA_NC_DRAFT": "dflash2"}):

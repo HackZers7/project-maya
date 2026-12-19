@@ -129,8 +129,10 @@ DEFAULTS = {
                                            # token is 32 x 32 = 1024 pixels, so 8192 is ~8.4 MP (a 4K screenshot)
     "MAYA_NC_GPUS": "0,1",                 # the GPUs maya-nemochonk (Mistral 5 Nano Maya-L) splits layers across
     "MAYA_NC_CONTEXT": "32768",            # the context in tokens (f16 KV takes ~2.8 GiB at 256K, ~5.6 GiB at 512K)
-    "MAYA_NC_KV": "f16",                   # the KV cache format: "f16" (the engine's default) or "q8"; kept in VRAM
-                                           # on each GPU for its own layers (this engine ignores KV streaming)
+    "MAYA_NC_KV": "f16",                   # the KV cache format: "f16" (the engine's default) or "q8"
+    "MAYA_NC_KV_STREAMING": "auto",        # "auto": stream when it lets the model fit or frees useful VRAM; "on":
+                                           # recent KV window in VRAM + full history in pinned RAM; "off": all in VRAM
+    "MAYA_NC_KV_RESIDENT": "",             # recent KV positions kept in VRAM when streaming ("" / "0": engine auto)
     "MAYA_NC_DRAFT": "mtp",                # "mtp": the model's built-in MTP block (the default); "auto": the engine's
                                            # adaptive pick; "off": plain decoding (no DFlash2 drafter in this set)
     "MAYA_NC_ABLATE": "off",               # "on": the refusal direction the setup downloaded into the model tree's
@@ -140,8 +142,7 @@ DEFAULTS = {
     "MAYA_NC_VISION_CPU": "yes",           # "yes": run the BF16 vision tower on CPU (--vision-cpu, MAYA_VISION_THREADS
                                            # threads) so it never competes for the GPUs' VRAM; "no": on demand on GPU
     "MAYA_NC_SLOT_KEEP": "1",              # "1": kept conversations outlive the engine (written into this model's
-                                           # own MAYA_Q4_SLOT_* env so NemoChonk never shares Qwen4's slot file;
-                                           # note: upstream's GPU backend has no state_io yet, CPU backend only)
+                                           # own MAYA_Q4_SLOT_* env so NemoChonk never shares Qwen4's slot file)
     "MAYA_NC_SLOT_CAP": "4",               # conversations kept aside besides the live one (in RAM)
     "MAYA_NC_SLOT_MIB": "8192",            # their RAM at most, MiB (0: no limit)
     "MAYA_NC_SLOT_FILE": "/data/slots/nemochonk-maya-l.ncslots",  # NemoChonk's own kept-conversations file
@@ -517,11 +518,11 @@ def manage_nemochonk(cfg: str) -> None:
     file name is the name the model management API shows and accepts (maya-<name>.json -> "<name>"),
     so a load or a switch names the model "nemochonk-nano-95b", the same as inference's model_name.
 
-    The knobs' refresh below mirrors what the setup writes: the cards, the context, the KV format
-    (kept in VRAM - this engine takes and ignores --kv-streaming/--kv-resident, so neither is written
-    here), the built-in MTP drafting ("mtp", "auto" or "off"), optional CPU threads, prompt chunk and
-    pinned-RAM cap, the vision tower on CPU (--vision-cpu) and the refusal direction (off by default
-    in the image, pinned on or off by MAYA_NC_ABLATE like MAYA_QWEN4_ABLATE)."""
+    The knobs' refresh below mirrors what the setup writes: the cards, the context, the KV format and
+    streaming window (--kv-streaming auto|on|off, optional --kv-resident), the built-in MTP drafting
+    ("mtp", "auto" or "off"), optional CPU threads, prompt chunk and pinned-RAM cap, the vision tower
+    on CPU (--vision-cpu) and the refusal direction (off by default in the image, pinned on or off by
+    MAYA_NC_ABLATE like MAYA_QWEN4_ABLATE)."""
     nc_root = "/models/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF"
     quant = "Maya-L"    # the quant folder of the GGUF tree that runs (the one on this machine)
     quant_dir = os.path.join(nc_root, quant)
@@ -605,6 +606,18 @@ def manage_nemochonk(cfg: str) -> None:
     args = set_flag(args, "--max-context", int(env["MAYA_NC_CONTEXT"]))
     kv = env["MAYA_NC_KV"].strip().lower()
     args = set_flag(args, "--kv", "q8" if kv in ("q8", "q8_0", "int8") else "f16")
+    kv_streaming = env["MAYA_NC_KV_STREAMING"].strip().lower()
+    if kv_streaming not in ("auto", "on", "off"):
+        sys.exit(f"[entrypoint] MAYA_NC_KV_STREAMING={env['MAYA_NC_KV_STREAMING']}: use auto, on or off")
+    args = set_flag(args, "--kv-streaming", kv_streaming)
+    kv_resident_raw = env["MAYA_NC_KV_RESIDENT"].strip()
+    try:
+        kv_resident = int(kv_resident_raw or 0)
+    except ValueError:
+        sys.exit(f"[entrypoint] MAYA_NC_KV_RESIDENT={env['MAYA_NC_KV_RESIDENT']}: expected a non-negative integer")
+    if kv_resident < 0:
+        sys.exit(f"[entrypoint] MAYA_NC_KV_RESIDENT={env['MAYA_NC_KV_RESIDENT']}: expected a non-negative integer")
+    args = set_flag(args, "--kv-resident", str(kv_resident) if kv_resident > 0 else None)
     args = set_flag(args, "--drafting", draft)
     args = set_flag(args, "--gpus", ",".join(str(g) for g in gpus)) if len(gpus) > 1 else set_flag(args, "--gpus")
     ram_gb = env["MAYA_NC_RAM_GB"].strip()
